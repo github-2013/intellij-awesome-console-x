@@ -3,11 +3,8 @@ package awesome.console;
 import com.intellij.execution.filters.Filter;
 import com.intellij.openapi.project.Project;
 import com.intellij.testFramework.fixtures.BasePlatformTestCase;
-import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.jetbrains.annotations.NotNull;
 
 /**
  * AwesomeLinkFilterProvider 缓存与创建入口测试。
@@ -43,15 +40,16 @@ public class AwesomeLinkFilterProviderTest extends BasePlatformTestCase {
 					throw new AssertionError("已 dispose 项目不应再进入 Filter 构造: " + name);
 				});
 
-		int cacheBefore = providerCache().size();
+		AwesomeLinkFilter active = AwesomeLinkFilterProvider.getFilter(getProject());
+		assertNotNull(active);
 		AwesomeLinkFilter created = AwesomeLinkFilterProvider.getFilter(disposed);
 		AwesomeLinkFilterProvider provider = new AwesomeLinkFilterProvider();
 		Filter[] defaults = provider.getDefaultFilters(disposed);
 
 		assertNull("getFilter 对已 dispose 项目须返回 null 且不创建", created);
 		assertEquals("getDefaultFilters 对已 dispose 项目须返回空数组", 0, defaults.length);
-		assertFalse("cache 不得写入已 dispose 的项目", providerCache().containsKey(disposed));
-		assertEquals("不得因 dispose 短路而改动其他 cache 条目", cacheBefore, providerCache().size());
+		assertSame("已关闭项目的查询不能影响其他项目的实例",
+				active, AwesomeLinkFilterProvider.getFilterIfExists(getProject()));
 		assertNull("getFilterIfExists 仍只读，不得创建", AwesomeLinkFilterProvider.getFilterIfExists(disposed));
 		assertEquals("除 isDisposed/身份方法外不得碰 Project", 0, unexpectedProjectCalls.get());
 	}
@@ -59,23 +57,16 @@ public class AwesomeLinkFilterProviderTest extends BasePlatformTestCase {
 	/**
 	 * 未 dispose 项目仍按单例写入 cache；getFilterIfExists 只读不创建。
 	 */
-	public void testLiveProjectFilterIsCachedSingleton() {
+	public void testLiveProjectFilterIsCachedSingleton() throws Exception {
 		Project project = getProject();
 		assertFalse("测试项目应仍可用", project.isDisposed());
 
-		int cacheBefore = providerCache().size();
-		AwesomeLinkFilter peeked = AwesomeLinkFilterProvider.getFilterIfExists(project);
-		assertEquals("getFilterIfExists 只读，不得写入 cache",
-				cacheBefore, providerCache().size());
-		assertSame("连续只读查询不得创建新实例",
-				peeked, AwesomeLinkFilterProvider.getFilterIfExists(project));
+		ConsoleTestState.evictProviderFilter(project);
+		assertNull("只读查询不得创建实例", AwesomeLinkFilterProvider.getFilterIfExists(project));
+		assertNull("重复查询也不能得到新实例", AwesomeLinkFilterProvider.getFilterIfExists(project));
 
 		AwesomeLinkFilter first = AwesomeLinkFilterProvider.getFilter(project);
 		assertNotNull("未 dispose 项目应得到 Filter", first);
-		if (peeked != null) {
-			assertSame("已缓存时 getFilter 必须复用", peeked, first);
-		}
-		assertTrue("未 dispose 项目应在 cache 中", providerCache().containsKey(project));
 		assertSame("同一项目应复用单例", first, AwesomeLinkFilterProvider.getFilter(project));
 		assertSame("getFilterIfExists 只返回已缓存实例",
 				first, AwesomeLinkFilterProvider.getFilterIfExists(project));
@@ -86,15 +77,4 @@ public class AwesomeLinkFilterProviderTest extends BasePlatformTestCase {
 		assertSame(first, defaults[0]);
 	}
 
-	@NotNull
-	@SuppressWarnings("unchecked")
-	private static Map<Project, Filter[]> providerCache() {
-		try {
-			Field field = AwesomeLinkFilterProvider.class.getDeclaredField("cache");
-			field.setAccessible(true);
-			return (Map<Project, Filter[]>) field.get(null);
-		} catch (ReflectiveOperationException e) {
-			throw new AssertionError(e);
-		}
-	}
 }

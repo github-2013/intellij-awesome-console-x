@@ -15,6 +15,18 @@
 	<change-notes>
 		<![CDATA[
 		<p>
+			<b>0.1337.46</b><br/>
+			<ul>
+				<li>Fixed a naming conflict that could prevent settings from being saved. Settings are now stored under a separate name and file, so preferences set in earlier versions are not imported and must be applied again after upgrading.</li>
+				<li>Invalid saved line limits now fall back to the default. Chunked matching no longer skips a final single character.</li>
+				<li>URLs spanning chunks now open in full. At the line limit, complete quoted URLs stay clickable and partial addresses are skipped. File names in web URLs no longer open local files. File and URL highlights stay aligned when ANSI color codes are ignored.</li>
+				<li>Changing the non-text file list or toggling it no longer rebuilds the index. Duplicate extensions are accepted.</li>
+				<li>If the IDE's memory-mapped storage fails during indexing, the plugin logs a warning without reporting a second error after Settings closes. The previous index stays in use unless project roots have changed.</li>
+				<li>Truncated paths no longer link to files in excluded directories when the first scan fails or a direct disk lookup bypasses directory traversal. Newly added files now follow the same ignore rules as a full scan.</li>
+				<li>Changing project roots invalidates old results and starts a new scan. Disk lookup supports explicitly configured symlink roots and checks new path suffixes for duplicates in newly created directories.</li>
+				<li>Settings track background rebuilds even after a timeout or reopening the window. Canceling a rebuild preserves the previous result without reporting a failure. Delayed file events no longer inflate ignored file counts.</li>
+				<li>Clear discards pending file changes and unfinished rebuilds. Index controls recover after cancellation or reopening Settings. Closing a project during an operation no longer reports an index failure.</li>
+			</ul>
 			<b>0.1337.45</b><br/>
 			<ul>
 				<li>Fixed an InvalidVirtualFileAccessException reported when a folder was deleted and recreated while the IDE refreshed files, for example build output folders or projects on WSL and network drives. Other file changes from the same refresh now still update the link index.</li>
@@ -368,7 +380,7 @@
 		<consoleFilterProvider implementation="awesome.console.AwesomeLinkFilterProvider"/>
 		<applicationConfigurable
 			instance="awesome.console.config.AwesomeConsoleConfig"
-			id="awesome.console.config.AwesomeConsoleConfig"
+			id="awesome.console.x.config.AwesomeConsoleConfig"
 			displayName="Awesome Console X"
 		/>
 		<applicationService

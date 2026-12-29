@@ -174,7 +174,7 @@ sequenceDiagram
 5. **误链比漏链更严重。** git delete / rename / `--stat` 截断、同名文件、目录后缀命中，必须有“不该成链”的测试。磁盘多命中不要悄悄链第一个。
 6. **测试框架是 JUnit 4**（`junit:junit:4.13.2`）。平台用例继承 `BasePlatformTestCase`、方法名 `testXxx`；纯单元测试可用 `@org.junit.Test`。不要引入 JUnit 5。
 7. **对话框用 IntelliJ `Messages`，不要用 `JOptionPane`。**
-8. **忽略模式关闭时应允许空正则**；开启时才校验非空且为合法 regex。Apply 后 UI 从 storage 回读，不要只改内存里的表单字段。
+8. 启用忽略模式时正则不能为空；关闭时允许留空，但修改后的非空正则仍须合法。Apply 后 UI 从 storage 回读，不要只改内存里的表单字段。
 9. **注释用简体中文**；专有名词（Filter、VFS、EDT、Pattern）保留英文。
 10. **不要顺手大重构。** 只改任务需要的文件；不要把 `AwesomeLinkFilter` 拆文件，除非任务就是拆。
 

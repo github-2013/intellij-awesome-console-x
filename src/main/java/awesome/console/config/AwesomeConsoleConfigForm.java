@@ -22,8 +22,8 @@ import java.awt.event.ActionListener;
 import java.awt.event.KeyEvent;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import org.jetbrains.annotations.NotNull;
@@ -73,23 +73,29 @@ public class AwesomeConsoleConfigForm implements AwesomeConsoleDefaults {
     private Map<JComponent, Set<JCheckBox>> bindMap2;
 
     // 索引管理服务
-    private IndexManagementService indexManagementService;
+    private final IndexManagementService indexManagementService;
     // 自定义双色进度条UI
     private DualColorProgressBarUI dualColorProgressBarUI;
     // 表单是否已销毁，用于忽略过期的异步状态刷新
     private volatile boolean disposed;
-    // 自动初始化与手动 Rebuild 共用的进度监听。
-    // attach 发生在池化线程、detach 可能发生在 EDT 或另一个池化线程，
-    // 因此这两个字段必须 volatile，否则 detach 可能读到过期引用而漏掉注销（监听器泄漏）
-    private volatile Consumer<AwesomeLinkFilter.ReloadProgress> buildingProgressListener;
-    private volatile Project buildingProgressProject;
-    private volatile AwesomeLinkFilter.ReloadProgress pendingIndexingProgress;
-    private volatile String pendingIndexingAction;
-    private final AtomicBoolean indexingProgressUiScheduled = new AtomicBoolean(false);
+    // 只有 EDT 切换代次。后台查询、进度回调和下一批重建通知都必须带回原代次。
     private final AtomicLong indexUiGeneration = new AtomicLong();
+    private Consumer<AwesomeLinkFilter.ReloadProgress> buildingProgressListener;
+    private Project buildingProgressProject;
+    private CompletableFuture<Void> operationFinished;
+    private CompletableFuture<Void> nextReload;
+    private boolean manualOperationInProgress;
 
     private static final String ACTION_BUILDING = "Building file index";
     private static final String ACTION_REBUILDING = "Rebuilding index";
+
+    public AwesomeConsoleConfigForm() {
+        this(new IndexManagementService());
+    }
+
+    public AwesomeConsoleConfigForm(@NotNull IndexManagementService indexManagementService) {
+        this.indexManagementService = indexManagementService;
+    }
 
     private void createUIComponents() {
         bindMap = new HashMap<>();
@@ -481,22 +487,18 @@ public class AwesomeConsoleConfigForm implements AwesomeConsoleDefaults {
         rebuildIndexButton.addActionListener(e -> rebuildIndex());
 
         clearIndexButton = new JButton("Clear");
-        clearIndexButton.setToolTipText("Clear the file index. It will be automatically rebuilt when needed.");
+        clearIndexButton.setToolTipText("Clear the file index and discard pending updates.");
         clearIndexButton.addActionListener(e -> clearIndex());
-
-        // 创建索引管理服务
-        indexManagementService = new IndexManagementService();
     }
 
     /**
      * 获取当前活动项目
      */
     private Project getCurrentProject() {
-        Project[] openProjects = ProjectManager.getInstance().getOpenProjects();
-        if (openProjects.length == 0) {
-            return null;
+        for (Project project : ProjectManager.getInstance().getOpenProjects()) {
+            if (!project.isDisposed()) return project;
         }
-        return openProjects[0];
+        return null;
     }
 
     /**
@@ -507,136 +509,144 @@ public class AwesomeConsoleConfigForm implements AwesomeConsoleDefaults {
      * 再在 {@link IndexManagementService#whenCacheReady(Project)} 完成后刷新最终统计。
      */
     public void updateIndexStatus() {
-        if (disposed) {
+        // 本页手动操作由服务回调收尾，Apply 等刷新不能抢先覆盖它的结果。
+        if (disposed || manualOperationInProgress) {
             return;
         }
         Project project = getCurrentProject();
         if (project == null) {
+            nextIndexUiGeneration();
             indexStatusLabel.setText("Index Status: No project opened");
+            indexStatusLabel.setToolTipText(null);
             indexStatusLabel.setForeground(JBColor.GRAY);
-            setProgressLegend("0%");
+            updateProgressBarFromStats(null);
+            restoreIndexButtonsIdle();
             rebuildIndexButton.setEnabled(false);
             clearIndexButton.setEnabled(false);
             return;
         }
+        refreshIndexStatusFromService(project);
+    }
 
+    private long nextIndexUiGeneration() {
+        long generation = indexUiGeneration.incrementAndGet();
+        if (nextReload != null) {
+            nextReload.cancel(false);
+            nextReload = null;
+        }
+        if (buildingProgressListener != null) {
+            indexManagementService.removeReloadProgressListener(buildingProgressProject, buildingProgressListener);
+            buildingProgressListener = null;
+            buildingProgressProject = null;
+        }
+        return generation;
+    }
+
+    private void postIndexUi(long generation, Runnable update) {
+        ApplicationManager.getApplication().invokeLater(() -> {
+            if (!disposed && generation == indexUiGeneration.get()) {
+                update.run();
+            }
+        }, ModalityState.any());
+    }
+
+    private void refreshIndexStatusFromService(Project project) {
+        refreshIndexStatusFromService(project, true);
+    }
+
+    private void refreshIndexStatusFromService(Project project, boolean showProgress) {
+        long generation = nextIndexUiGeneration();
+        // 查询可能在返回 Future 前就被平台取消，禁用按钮时必须已经有独立的恢复路径。
+        if (indexManagementService.isOperationInProgress()) waitForOtherOperation();
         ApplicationManager.getApplication().executeOnPooledThread(() -> {
             try {
-                // 先拿到（必要时创建）Filter：构造会调度 open-project reload。
-                // 若先走 filterForQuery，Building/挂监听永远赶不上首次构建。
+                // 查询前记录批次，才能识别取得旧结果后、EDT 回写前已经完成的新一批。
+                long revision = indexManagementService.getReloadRevision(project);
                 CompletableFuture<Void> ready = indexManagementService.whenCacheReady(project);
-                boolean reloadRunning = indexManagementService.isReloadScheduledOrRunning(project);
-                if (reloadRunning) {
-                    String action = indexManagementService.isCacheBuilding(project)
-                            ? ACTION_BUILDING
-                            : ACTION_REBUILDING;
-                    ApplicationManager.getApplication().invokeLater(() -> {
-                        if (disposed || indexStatusLabel == null) {
-                            return;
-                        }
+                if (showProgress && (!ready.isDone() || revision != indexManagementService.getReloadRevision(project))) {
+                    String action = indexManagementService.isCacheBuilding(project) ? ACTION_BUILDING : ACTION_REBUILDING;
+                    postIndexUi(generation, () -> {
                         showIndexingStartUI(project.getName(), action);
-                    }, ModalityState.any());
-                    // 必须先挂接监听，再注册 whenComplete：若重建刚好结束，
-                    // completedFuture.whenComplete 会同步执行并立刻 detach
-                    attachIndexingProgressListener(project, action);
-                    // 可能先拿到上一轮 completedFuture，再遇到新一轮 reload
-                    if (ready.isDone()) {
-                        ready = indexManagementService.whenCacheReady(project);
-                    }
+                        if (ready.isDone()) return;
+                        buildingProgressProject = project;
+                        buildingProgressListener = createProgressListener(project, action, generation);
+                        indexManagementService.addReloadProgressListener(project, buildingProgressListener);
+                    });
                 }
-
-                ready.whenComplete((ignored, error) -> {
-                    detachBuildingProgressListener();
-                    if (disposed) {
-                        return;
-                    }
-                    if (error instanceof CancellationException) {
-                        return;
-                    }
-                    if (error != null) {
-                        Exception exception = error instanceof Exception
-                                ? (Exception) error
-                                : new RuntimeException(error);
+                // 即使完成 Future 的是 EDT，也只能在后台遍历缓存统计文件数。
+                ready.whenCompleteAsync((ignored, error) -> {
+                    if (disposed || generation != indexUiGeneration.get()) return;
+                    if (error instanceof Exception exception) {
                         ExceptionHandling.rethrowIfExceptionMustNotBeLogged(exception);
-                        logger.error("Failed to wait for index: " + error.getMessage(), exception);
-                        ApplicationManager.getApplication().invokeLater(() -> {
-                            if (disposed || indexStatusLabel == null) {
-                                return;
-                            }
-                            showIndexErrorUI(project, error.getMessage());
-                        }, ModalityState.any());
-                        return;
                     }
-                    refreshIndexStatusFromService(project);
-                });
+                    try {
+                        boolean readStats = error == null && revision == indexManagementService.getReloadRevision(project);
+                        AwesomeLinkFilter.IndexStatistics stats = readStats ? indexManagementService.getIndexStatistics(project) : null;
+                        postIndexUi(generation, () -> {
+                            if (project.isDisposed() || error instanceof CancellationException
+                                    || revision != indexManagementService.getReloadRevision(project)
+                                    || indexManagementService.isReloadScheduledOrRunning(project)) {
+                                // 取消不改变 Filter 保存的终态，过期的成功和失败也不能直接回显。
+                                updateIndexStatus();
+                            } else {
+                                finishIndexStatus(project, revision, stats, error);
+                            }
+                        });
+                    } catch (Exception e) {
+                        ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
+                        reportStatusQueryFailure(project, generation, e);
+                    }
+                }, ApplicationManager.getApplication()::executeOnPooledThread);
             } catch (Exception e) {
                 ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
-                logger.error("Failed to update index status: " + e.getMessage(), e);
-                ApplicationManager.getApplication().invokeLater(() -> {
-                    if (disposed || indexStatusLabel == null) {
-                        return;
-                    }
-                    showIndexErrorUI(project, e.getMessage());
-                }, ModalityState.any());
+                reportStatusQueryFailure(project, generation, e);
             }
         });
     }
 
-    /**
-     * 从索引服务读取最新统计并刷新 UI
-     */
-    private void refreshIndexStatusFromService(Project project) {
-        try {
-            AwesomeLinkFilter.IndexStatistics stats = indexManagementService.getIndexStatistics(project);
-            ApplicationManager.getApplication().invokeLater(() -> {
-                if (disposed || indexStatusLabel == null) {
-                    return;
-                }
-                if (stats != null) {
-                    // 只看 reload；onComplete 期间互斥仍持有，不能当 busy
-                    if (indexManagementService.isReloadScheduledOrRunning(project)) {
-                        String action = indexManagementService.isCacheBuilding(project)
-                                ? ACTION_BUILDING
-                                : ACTION_REBUILDING;
-                        showIndexingStartUI(project.getName(), action);
-                        attachIndexingProgressListener(project, action);
-                        return;
-                    }
-                    updateIndexStatusUI(project.getName(), stats);
-                    restoreIndexButtonsIdle();
-                } else {
-                    indexStatusLabel.setText("Index Status: Service not available");
-                    indexStatusLabel.setForeground(JBColor.RED);
-                    rebuildIndexButton.setEnabled(false);
-                    clearIndexButton.setEnabled(false);
-                }
-            }, ModalityState.any());
-        } catch (Exception e) {
-            ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
-            logger.error("Failed to update index status: " + e.getMessage(), e);
-            ApplicationManager.getApplication().invokeLater(() -> {
-                if (disposed || indexStatusLabel == null) {
-                    return;
-                }
-                indexStatusLabel.setText("Index Status: Error - " + e.getMessage());
-                indexStatusLabel.setForeground(JBColor.RED);
-            }, ModalityState.any());
+    private void reportStatusQueryFailure(Project project, long generation, Exception e) {
+        ExceptionHandling.logIndexingFailure(logger, "Failed to update index status: " + e.getMessage(), e);
+        postIndexUi(generation, () -> finishIndexStatus(project, indexManagementService.getReloadRevision(project), null, e));
+    }
+
+    /** 互斥在 EDT 释放。跨查询只等这一次，释放后立即换代，防止旧统计覆盖新查询。 */
+    private void waitForOtherOperation() {
+        applyIndexButtonsBusy();
+        if (operationFinished != null) return;
+        operationFinished = indexManagementService.whenOperationFinished();
+        operationFinished.thenRun(() -> {
+            operationFinished = null;
+            updateIndexStatus();
+        });
+    }
+
+    private void watchNextReload(Project project, long revision) {
+        long generation = indexUiGeneration.get();
+        nextReload = indexManagementService.whenNextReload(project, revision);
+        nextReload.thenRun(() -> postIndexUi(generation, this::updateIndexStatus));
+    }
+
+    private void finishIndexStatus(Project project, long revision, AwesomeLinkFilter.IndexStatistics stats, Throwable error) {
+        nextIndexUiGeneration();
+        if (error != null) {
+            showIndexErrorUI(project, error.getMessage());
+        } else if (stats != null) {
+            updateIndexStatusUI(project.getName(), stats);
+        } else {
+            indexStatusLabel.setText("Index Status: Service not available");
+            indexStatusLabel.setForeground(JBColor.RED);
+            rebuildIndexButton.setEnabled(false);
+            clearIndexButton.setEnabled(false);
+        }
+        if (indexManagementService.isOperationInProgress()) {
+            waitForOtherOperation();
+        } else if (stats != null || error != null) {
+            watchNextReload(project, revision);
+            restoreIndexButtonsIdle();
         }
     }
 
     private void restoreIndexButtonsIdle() {
-        restoreIndexButtonsIdle(false);
-    }
-
-    /** @param finishingCurrentOperation onComplete/onError 期间互斥尚未释放，不当成仍 busy */
-    private void restoreIndexButtonsIdle(boolean finishingCurrentOperation) {
-        Project project = getCurrentProject();
-        if ((!finishingCurrentOperation && indexManagementService.isOperationInProgress())
-                || (project != null && indexManagementService.isReloadScheduledOrRunning(project))) {
-            applyIndexButtonsBusy();
-            scheduleRestoreButtonsWhenReloadIdle();
-            return;
-        }
         if (rebuildIndexButton != null) {
             rebuildIndexButton.setEnabled(true);
             rebuildIndexButton.setText("Rebuild");
@@ -645,7 +655,6 @@ public class AwesomeConsoleConfigForm implements AwesomeConsoleDefaults {
             clearIndexButton.setEnabled(true);
             clearIndexButton.setText("Clear");
         }
-        detachBuildingProgressListener();
     }
 
     private void applyIndexButtonsBusy() {
@@ -673,80 +682,16 @@ public class AwesomeConsoleConfigForm implements AwesomeConsoleDefaults {
             dualColorProgressBarUI.updatePercentages(0, 0);
         }
         applyIndexButtonsBusy();
-        scheduleRestoreButtonsWhenReloadIdle();
     }
 
-    /** reload 结束后再恢复按钮；判定瞬间若已空闲也要补一次 restore */
-    private void scheduleRestoreButtonsWhenReloadIdle() {
-        Project project = getCurrentProject();
-        if (project == null) {
-            return;
-        }
-        if (!indexManagementService.isReloadScheduledOrRunning(project)) {
-            if (!indexManagementService.isOperationInProgress()) {
-                ApplicationManager.getApplication().invokeLater(
-                        this::restoreIndexButtonsIdle, ModalityState.any());
+    /** 每个监听器独立合并高频进度，已注销监听的在途回调不能写入新一轮。 */
+    private Consumer<AwesomeLinkFilter.ReloadProgress> createProgressListener(Project project, String action, long generation) {
+        AtomicReference<AwesomeLinkFilter.ReloadProgress> pending = new AtomicReference<>();
+        return progress -> {
+            if (pending.getAndSet(progress) == null) {
+                postIndexUi(generation, () -> applyIndexingProgressUI(project.getName(), action, pending.getAndSet(null)));
             }
-            return;
-        }
-        indexManagementService.whenCacheReady(project).whenComplete((ignored, error) -> {
-            if (disposed) {
-                return;
-            }
-            ApplicationManager.getApplication().invokeLater(
-                    this::restoreIndexButtonsIdle, ModalityState.any());
-        });
-    }
-
-    /**
-     * 挂接实时进度监听，重建已开始后也能收到后续节流更新
-     */
-    private synchronized void attachIndexingProgressListener(Project project, String action) {
-        detachBuildingProgressListener();
-        buildingProgressProject = project;
-        buildingProgressListener = progress -> scheduleIndexingProgressUi(project.getName(), action, progress);
-        indexManagementService.addReloadProgressListener(project, buildingProgressListener);
-    }
-
-    /**
-     * 取消实时进度监听，避免设置页关闭后仍刷新 UI。
-     * <p>
-     * 与 {@link #attachIndexingProgressListener} 一同加锁并先快照后置空：
-     * attach 在池化线程、detach 可能在 EDT 或另一个池化线程，分两次读取
-     * listener 与 project 字段会读到不一致的组合，导致注销落空而泄漏监听器。
-     */
-    private synchronized void detachBuildingProgressListener() {
-        Consumer<AwesomeLinkFilter.ReloadProgress> listener = buildingProgressListener;
-        Project listenerProject = buildingProgressProject;
-        buildingProgressListener = null;
-        buildingProgressProject = null;
-        pendingIndexingProgress = null;
-        pendingIndexingAction = null;
-        if (listener != null && listenerProject != null) {
-            indexManagementService.removeReloadProgressListener(listenerProject, listener);
-        }
-    }
-
-    /**
-     * 合并高频进度回调，避免每个 50ms 节流点都往 EDT 塞事件。
-     * 自动初始化与手动 Rebuild 共用。
-     */
-    private void scheduleIndexingProgressUi(String projectName, String action, AwesomeLinkFilter.ReloadProgress progress) {
-        pendingIndexingProgress = progress;
-        pendingIndexingAction = action;
-        if (!indexingProgressUiScheduled.compareAndSet(false, true)) {
-            return;
-        }
-        ApplicationManager.getApplication().invokeLater(() -> {
-            indexingProgressUiScheduled.set(false);
-            AwesomeLinkFilter.ReloadProgress latest = pendingIndexingProgress;
-            String latestAction = pendingIndexingAction;
-            if (disposed || latest == null || latestAction == null
-                    || indexStatusLabel == null || indexProgressBar == null) {
-                return;
-            }
-            applyIndexingProgressUI(projectName, latestAction, latest);
-        }, ModalityState.any());
+        };
     }
 
     /**
@@ -839,73 +784,7 @@ public class AwesomeConsoleConfigForm implements AwesomeConsoleDefaults {
         }
 
         applyIndexButtonsBusy();
-
-        indexManagementService.rebuildIndex(project, mainPanel, new IndexManagementService.ProgressCallback() {
-            // 受理后才分配代次，避免被拒绝时把在飞回调判过期
-            private volatile long generation = -1;
-
-            private boolean isCurrentGeneration() {
-                return generation >= 0 && generation == indexUiGeneration.get();
-            }
-
-            @Override
-            public void onStart(String operationType) {
-                generation = indexUiGeneration.incrementAndGet();
-                if (disposed || rebuildIndexButton == null || clearIndexButton == null
-                        || indexStatusLabel == null || indexProgressBar == null) {
-                    return;
-                }
-                rebuildIndexButton.setEnabled(false);
-                clearIndexButton.setEnabled(false);
-                rebuildIndexButton.setText("Rebuilding...");
-                showIndexingStartUI(project.getName(), ACTION_REBUILDING);
-            }
-
-            @Override
-            public void onRejected(String operationType, String reason) {
-                if (disposed || indexManagementService.isOperationInProgress()) {
-                    return;
-                }
-                restoreIndexButtonsIdle();
-            }
-
-            @Override
-            public void onProgress(AwesomeLinkFilter.ReloadProgress progress) {
-                if (!isCurrentGeneration() || disposed || indexStatusLabel == null || indexProgressBar == null) {
-                    return;
-                }
-                scheduleIndexingProgressUi(project.getName(), ACTION_REBUILDING, progress);
-            }
-
-            @Override
-            public void onComplete(String operationType, AwesomeLinkFilter.IndexStatistics stats, long duration) {
-                if (!isCurrentGeneration()) {
-                    return;
-                }
-                if (disposed || rebuildIndexButton == null || clearIndexButton == null || indexProgressBar == null) {
-                    logger.info("Rebuild completed in background (UI already disposed)");
-                    return;
-                }
-                restoreIndexButtonsIdle(true);
-                indexProgressBar.setIndeterminate(false);
-                indexProgressBar.setValue(100);
-                updateIndexStatus();
-            }
-
-            @Override
-            public void onError(String operationType, String error) {
-                if (!isCurrentGeneration()) {
-                    return;
-                }
-                if (disposed || rebuildIndexButton == null || clearIndexButton == null
-                        || indexStatusLabel == null || indexProgressBar == null) {
-                    logger.error("Rebuild failed in background (UI already disposed): " + error);
-                    return;
-                }
-                restoreIndexButtonsIdle(true);
-                showIndexErrorUI(project, error);
-            }
-        });
+        indexManagementService.rebuildIndex(project, mainPanel, new IndexOperationCallback(project));
     }
 
     /**
@@ -921,75 +800,119 @@ public class AwesomeConsoleConfigForm implements AwesomeConsoleDefaults {
         // JOptionPane 走 JVM 默认 Locale 与原生窗口装饰，按钮语言/标题栏主题不会跟随 IDE
         int result = Messages.showYesNoDialog(
                 mainPanel,
-                "Are you sure you want to clear the file index?\nIt will be automatically rebuilt when needed.",
+                "Clear the file index and discard pending updates?\nClick Rebuild afterwards to index the project again.",
                 "Confirm Clear",
                 Messages.getWarningIcon());
         if (result != Messages.YES) {
             return;
         }
 
-        indexManagementService.clearIndex(project, mainPanel, new IndexManagementService.ProgressCallback() {
-            private volatile long generation = -1;
+        rebuildIndexButton.setEnabled(false);
+        clearIndexButton.setEnabled(false);
+        indexManagementService.clearIndex(project, mainPanel, new IndexOperationCallback(project));
+    }
 
-            private boolean isCurrentGeneration() {
-                return generation >= 0 && generation == indexUiGeneration.get();
-            }
+    private final class IndexOperationCallback implements IndexManagementService.ProgressCallback {
+        private final Project project;
+        private long generation = indexUiGeneration.get();
+        private volatile Consumer<AwesomeLinkFilter.ReloadProgress> progressListener;
 
-            @Override
-            public void onStart(String operationType) {
-                generation = indexUiGeneration.incrementAndGet();
-                if (disposed || rebuildIndexButton == null || clearIndexButton == null
-                        || indexStatusLabel == null || indexProgressBar == null) {
-                    return;
-                }
+        private IndexOperationCallback(Project project) {
+            this.project = project;
+        }
+
+        @Override
+        public void onStart(String operationType) {
+            if (disposed) return;
+            // 只有受理后才切换代次，拒绝不能让在途查询失效。
+            generation = nextIndexUiGeneration();
+            manualOperationInProgress = true;
+            if (IndexManagementService.OPERATION_CLEAR.equals(operationType)) {
                 rebuildIndexButton.setEnabled(false);
                 clearIndexButton.setEnabled(false);
                 clearIndexButton.setText("Clearing...");
                 indexStatusLabel.setText(String.format("Clearing index [%s]...", project.getName()));
                 indexStatusLabel.setForeground(new JBColor(new Color(244, 67, 54), new Color(239, 83, 80)));
+            } else {
+                showIndexingStartUI(project.getName(), ACTION_REBUILDING);
+                progressListener = createProgressListener(project, ACTION_REBUILDING, generation);
             }
+        }
 
-            @Override
-            public void onRejected(String operationType, String reason) {
-                if (disposed || indexManagementService.isOperationInProgress()) {
-                    return;
-                }
+        @Override
+        public void onRejected(String operationType, String reason) {
+            if (disposed || generation != indexUiGeneration.get() || manualOperationInProgress) return;
+            if (project.isDisposed() || indexManagementService.isOperationInProgress()
+                    || indexManagementService.isReloadScheduledOrRunning(project)) {
+                updateIndexStatus();
+            } else {
                 restoreIndexButtonsIdle();
             }
+        }
 
-            @Override
-            public void onComplete(String operationType, AwesomeLinkFilter.IndexStatistics stats, long duration) {
-                if (!isCurrentGeneration()) {
-                    return;
-                }
-                if (disposed || rebuildIndexButton == null || clearIndexButton == null || indexProgressBar == null) {
-                    logger.info("Clear completed in background (UI already disposed)");
-                    return;
-                }
-                restoreIndexButtonsIdle(true);
-                // 清除完成后，索引为空，进度条应该显示 0%
-                indexProgressBar.setValue(0);
-                setProgressLegend("0%");
-                if (dualColorProgressBarUI != null) {
-                    dualColorProgressBarUI.updatePercentages(0, 0);
-                }
-                updateIndexStatus();
-            }
+        @Override
+        public void onProgress(AwesomeLinkFilter.ReloadProgress progress) {
+            Consumer<AwesomeLinkFilter.ReloadProgress> listener = progressListener;
+            if (listener != null) listener.accept(progress);
+        }
 
-            @Override
-            public void onError(String operationType, String error) {
-                if (!isCurrentGeneration()) {
-                    return;
-                }
-                if (disposed || rebuildIndexButton == null || clearIndexButton == null
-                        || indexStatusLabel == null || indexProgressBar == null) {
-                    logger.error("Clear failed in background (UI already disposed): " + error);
-                    return;
-                }
-                restoreIndexButtonsIdle(true);
-                showIndexErrorUI(project, error);
+        private boolean finishOperation() {
+            if (disposed || generation != indexUiGeneration.get()) return false;
+            manualOperationInProgress = false;
+            progressListener = null;
+            nextIndexUiGeneration();
+            return true;
+        }
+
+        @Override
+        public void onComplete(String operationType, AwesomeLinkFilter.IndexStatistics stats, long duration) {
+            // Clear 回传的是清理前统计，重建结束后也可能已有下一轮。
+            refreshAfterOperation();
+        }
+
+        @Override
+        public void onCancelled(String operationType) {
+            refreshAfterOperation();
+        }
+
+        @Override
+        public void onReloadFailed(String error) {
+            // Filter 保留失败，若后续重试已经成功则以最新结果为准。
+            refreshAfterOperation();
+        }
+
+        private void refreshAfterOperation() {
+            if (finishOperation()) {
+                // 服务在回调返回后才释放互斥，下一次 EDT 事件再查询。
+                postIndexUi(indexUiGeneration.get(), AwesomeConsoleConfigForm.this::updateIndexStatus);
             }
-        });
+        }
+
+        @Override
+        public void onTimeout(String operationType, String error) {
+            if (!finishOperation()) return;
+            indexStatusLabel.setText("Index Status: " + error + ". Rebuilding in background...");
+            indexStatusLabel.setToolTipText(indexStatusLabel.getText());
+            setProgressLegend("Rebuilding...");
+            // 超时只结束同步等待。保留超时提示，直到后台重建结束，再读取实际终态。
+            postIndexUi(indexUiGeneration.get(), () -> refreshIndexStatusFromService(project, false));
+        }
+
+        @Override
+        public void onError(String operationType, String error) {
+            if (!finishOperation()) return;
+            // 普通服务错误可能发生在重建之前，不能用已有缓存的成功状态覆盖它。
+            showIndexErrorUI(project, error);
+            watchNextReload(project, indexManagementService.getReloadRevision(project));
+            if (!indexManagementService.isReloadScheduledOrRunning(project)) {
+                restoreIndexButtonsIdle();
+            } else {
+                // 另有重建在途，只等它结束再恢复按钮；不能把它的结果当成本次操作的结果。
+                long current = indexUiGeneration.get();
+                indexManagementService.whenCacheReady(project).whenComplete((ignored, failure) ->
+                        postIndexUi(current, AwesomeConsoleConfigForm.this::restoreIndexButtonsIdle));
+            }
+        }
     }
 
     /**
@@ -1044,11 +967,12 @@ public class AwesomeConsoleConfigForm implements AwesomeConsoleDefaults {
     /**
      * 清理资源（由 AwesomeConsoleConfig.disposeUIResources() 调用）
      * <p>
-     * 索引操作会在后台继续完成，不会被中断。此处仅标记表单已销毁，
-     * 避免关闭设置页后仍刷新已失效的 UI。
+     * 摘除本表单的订阅并作废已投递的回调，不中断后台索引操作。
      */
     public void dispose() {
         disposed = true;
-        detachBuildingProgressListener();
+        // 仅取消本表单的副本，不影响其他窗口的操作和完成信号。
+        if (operationFinished != null) operationFinished.cancel(false);
+        nextIndexUiGeneration();
     }
 }

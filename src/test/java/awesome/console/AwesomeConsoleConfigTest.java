@@ -1,5 +1,10 @@
 package awesome.console;
 
+import static awesome.console.ConsoleTestState.createForm;
+import static awesome.console.ConsoleTestState.evictProviderFilter;
+import static awesome.console.ConsoleTestState.rebuildTimes;
+import static awesome.console.util.StorageFailureFixture.storageFailure;
+
 import awesome.console.config.AwesomeConsoleConfig;
 import awesome.console.config.AwesomeConsoleConfigForm;
 import awesome.console.config.AwesomeConsoleConfigListener;
@@ -11,15 +16,18 @@ import com.intellij.notification.Notification;
 import com.intellij.notification.NotificationType;
 import com.intellij.notification.Notifications;
 import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.application.impl.LaterInvocator;
 import com.intellij.openapi.editor.markup.EffectType;
 import com.intellij.openapi.editor.markup.TextAttributes;
 import com.intellij.openapi.options.ConfigurationException;
+import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.project.Project;
-import com.intellij.openapi.util.Disposer;
-import java.lang.reflect.Field;
+import com.intellij.openapi.ui.TestDialog;
+import com.intellij.openapi.ui.TestDialogManager;
 import awesome.console.match.FileLinkMatch;
 import awesome.console.match.URLLinkMatch;
 import awesome.console.util.HyperlinkUtils;
+import com.intellij.testFramework.LoggedErrorProcessor;
 import com.intellij.testFramework.PlatformTestUtil;
 import com.intellij.testFramework.fixtures.BasePlatformTestCase;
 import com.intellij.ui.ColorPanel;
@@ -27,14 +35,19 @@ import com.intellij.util.xmlb.XmlSerializer;
 import org.jdom.Element;
 import java.awt.Color;
 import java.awt.Component;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import javax.swing.JFrame;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import javax.swing.JMenuItem;
 import javax.swing.JPanel;
 import java.util.regex.Pattern;
@@ -517,6 +530,51 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
         }
     }
 
+    public void testApplyNormalizesDuplicateFileTypes() throws Exception {
+        String original = storage.getFileTypes();
+        boolean enabled = storage.useFileTypes;
+        waitUntilFutureDone(filter.whenCacheReady(), 10_000, "初始索引就绪");
+        long revision = filter.getReloadRevision();
+        List<AwesomeConsoleConfigListener.ConfigChangeType> changes = new CopyOnWriteArrayList<>();
+        ApplicationManager.getApplication().getMessageBus().connect(getTestRootDisposable())
+                .subscribe(AwesomeConsoleConfigListener.TOPIC, changes::add);
+        AwesomeConsoleConfig config = new AwesomeConsoleConfig();
+        try {
+            storage.setFileTypes(null);
+            assertEquals(AwesomeConsoleDefaults.DEFAULT_FILE_TYPES, storage.getFileTypes());
+            AwesomeConsoleConfigForm form = createForm(config);
+            form.fileTypesTextField.setText(" PNG, gif ,png,, GIF, ");
+            config.apply();
+            assertEquals(Set.of("png", "gif"), storage.fileTypeSet);
+            assertEquals("png,gif", form.fileTypesTextField.getText());
+            assertFalse(config.isModified());
+            assertEquals("改变打开方式不应重建文件索引", revision, filter.getReloadRevision());
+            assertEquals(List.of(AwesomeConsoleConfigListener.ConfigChangeType.FILE_TYPES_CHANGED), changes);
+            changes.clear();
+
+            form.fileTypesTextField.setText(" GIF, png,PNG ");
+            config.apply();
+            assertEquals("gif,png", form.fileTypesTextField.getText());
+            assertFalse(config.isModified());
+            assertTrue("等价集合不应广播重建事件", changes.isEmpty());
+
+            form.fileTypesTextField.setText(" , , ");
+            config.apply();
+            assertEquals(List.of(AwesomeConsoleConfigListener.ConfigChangeType.FILE_TYPES_CHANGED), changes);
+            assertTrue(storage.fileTypeSet.isEmpty());
+            assertEquals("", form.fileTypesTextField.getText());
+            assertFalse(config.isModified());
+            form.fileTypesCheckBox.setSelected(!enabled);
+            config.apply();
+            assertEquals(!enabled, storage.useFileTypes);
+            assertEquals("清空列表和切换开关都不应重建", revision, filter.getReloadRevision());
+        } finally {
+            config.disposeUIResources();
+            storage.useFileTypes = enabled;
+            storage.setFileTypes(original);
+        }
+    }
+
     // ========== 八、其他兼容性配置测试 ==========
 
     /**
@@ -731,10 +789,7 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
         try {
             storage.useCustomHyperlinkColor = false;
             storage.setHyperlinkColorValue(AwesomeConsoleDefaults.DEFAULT_HYPERLINK_COLOR);
-            config.createComponent();
-            Field formField = AwesomeConsoleConfig.class.getDeclaredField("form");
-            formField.setAccessible(true);
-            AwesomeConsoleConfigForm form = (AwesomeConsoleConfigForm) formField.get(config);
+            AwesomeConsoleConfigForm form = createForm(config);
             Color schemeColor = HyperlinkUtils.extractHyperlinkColorFromColorScheme();
 
             assertFalse("Fresh form matches storage", config.isModified());
@@ -829,10 +884,7 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
             assertTrue("默认开启", new AwesomeConsoleStorage().resolvePackageRoots);
             storage.searchFiles = true;
             storage.resolvePackageRoots = true;
-            config.createComponent();
-            Field formField = AwesomeConsoleConfig.class.getDeclaredField("form");
-            formField.setAccessible(true);
-            AwesomeConsoleConfigForm form = (AwesomeConsoleConfigForm) formField.get(config);
+            AwesomeConsoleConfigForm form = createForm(config);
 
             assertFalse("Fresh form matches storage", config.isModified());
             assertEquals("Resolve paths relative to package.json modules.", form.resolvePackageRootsCheckBox.getText());
@@ -860,13 +912,12 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
         }
     }
 
-    /**
-     * ColorPanel 未公开 editable 状态，只能反射读取 myEditable。
-     */
-    private static boolean isColorPanelEditable(@NotNull ColorPanel colorPanel) throws Exception {
-        Field editableField = ColorPanel.class.getDeclaredField("myEditable");
-        editableField.setAccessible(true);
-        return editableField.getBoolean(colorPanel);
+    /** 色板始终启用，实际接收用户输入的文本框仅在自定义模式下启用。 */
+    private static boolean isColorPanelEditable(@NotNull ColorPanel colorPanel) {
+        for (Component child : colorPanel.getComponents()) {
+            if (child instanceof javax.swing.text.JTextComponent) return child.isEnabled();
+        }
+        throw new AssertionError("未找到色板输入框");
     }
 
     /**
@@ -1817,63 +1868,30 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
     public void testBuildingAndErrorClearStaleReadyTooltip() throws Exception {
         AwesomeLinkFilter live = AwesomeLinkFilterProvider.getFilter(getProject());
         waitUntilFutureDone(live.whenCacheReady(), 10_000, "初始缓存就绪");
-        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm();
+        CompletableFuture<Void> retry = new CompletableFuture<>();
+        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm(new IndexManagementService() {
+            private boolean initial = true;
+
+            @Override
+            public CompletableFuture<Void> whenCacheReady(Project project) {
+                if (!initial) return retry;
+                initial = false;
+                return super.whenCacheReady(project);
+            }
+        });
         try {
             form.updateIndexStatus();
-            long deadline = System.currentTimeMillis() + 5000;
-            while (System.currentTimeMillis() < deadline) {
-                PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue();
-                String tip = form.indexStatusLabel.getToolTipText();
-                if (tip != null && tip.contains("Last rebuild")) {
-                    break;
-                }
-                Thread.sleep(20);
-            }
-            assertTrue("Ready tooltip 须含 Last rebuild",
-                    form.indexStatusLabel.getToolTipText() != null
-                            && form.indexStatusLabel.getToolTipText().contains("Last rebuild"));
-
-            CountDownLatch releaseSwap = new CountDownLatch(1);
-            live.beforeCacheSwapHook = () -> {
-                try {
-                    if (!releaseSwap.await(15, TimeUnit.SECONDS)) {
-                        throw new IllegalStateException("release");
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new IllegalStateException(e);
-                }
-            };
-            try {
-                live.scheduleReloadAsync("r24-tooltip", null, true);
-                form.updateIndexStatus();
-                deadline = System.currentTimeMillis() + 5000;
-                String tip = "";
-                while (System.currentTimeMillis() < deadline) {
-                    PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue();
-                    tip = form.indexStatusLabel.getToolTipText();
-                    if (tip != null && !tip.contains("Last rebuild")
-                            && form.indexStatusLabel.getText() != null
-                            && form.indexStatusLabel.getText().contains("Rebuilding")) {
-                        break;
-                    }
-                    Thread.sleep(20);
-                }
-                assertFalse("Building 不得残留 Last rebuild tooltip，got: " + tip,
-                        tip != null && tip.contains("Last rebuild"));
-                java.lang.reflect.Method showError = AwesomeConsoleConfigForm.class
-                        .getDeclaredMethod("showIndexErrorUI",
-                                com.intellij.openapi.project.Project.class, String.class);
-                showError.setAccessible(true);
-                showError.invoke(form, getProject(), "r24-boom");
-                assertEquals("Error tooltip 须是完整 message",
-                        "r24-boom", form.indexStatusLabel.getToolTipText());
-                assertFalse("Error tooltip 不得残留 Last rebuild",
-                        form.indexStatusLabel.getToolTipText().contains("Last rebuild"));
-            } finally {
-                releaseSwap.countDown();
-                live.beforeCacheSwapHook = null;
-            }
+            PlatformTestUtil.waitWithEventsDispatching("就绪后提示应含上次重建时间",
+                    () -> form.indexStatusLabel.getToolTipText() != null
+                            && form.indexStatusLabel.getToolTipText().contains("Last rebuild"), 5);
+            form.updateIndexStatus();
+            PlatformTestUtil.waitWithEventsDispatching("重建时提示应切换到进行中",
+                    () -> form.indexStatusLabel.getToolTipText() != null
+                            && form.indexStatusLabel.getToolTipText().contains("Rebuilding"), 5);
+            assertFalse(form.indexStatusLabel.getToolTipText().contains("Last rebuild"));
+            retry.completeExceptionally(new IOException("r24-boom"));
+            PlatformTestUtil.waitWithEventsDispatching("失败后提示应为完整错误信息",
+                    () -> "r24-boom".equals(form.indexStatusLabel.getToolTipText()), 5);
         } finally {
             form.dispose();
         }
@@ -1933,6 +1951,60 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
         }
     }
 
+    /** 表单已经空闲，后续重建仅由 Filter 发起，不能依赖 Apply 或再次手动刷新。 */
+    public void testReadyFormTracksIndependentFilterReloads() {
+        myFixture.addFileToProject("reload/independent.ts", "export {};");
+        AwesomeLinkFilter live = AwesomeLinkFilterProvider.getFilter(getProject());
+        AtomicInteger queries = new AtomicInteger();
+        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm(new IndexManagementService() {
+            @Override
+            public CompletableFuture<Void> whenCacheReady(Project project) {
+                queries.incrementAndGet();
+                return super.whenCacheReady(project);
+            }
+        });
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        try {
+            form.updateIndexStatus();
+            PlatformTestUtil.waitWithEventsDispatching("等待表单首次就绪",
+                    () -> form.indexStatusLabel.getText().contains("files indexed")
+                            && form.rebuildIndexButton.isEnabled() && form.clearIndexButton.isEnabled(), 10);
+            int initialQueries = queries.get();
+
+            live.beforeCacheSwapHook = () -> release.orTimeout(15, TimeUnit.SECONDS).join();
+            CompletableFuture<Void> reload = live.scheduleReloadAsync("independent reload", null, true);
+            PlatformTestUtil.waitWithEventsDispatching("独立重建期间应显示进度并禁用操作",
+                    () -> form.indexStatusLabel.getText().contains("Rebuilding index")
+                            && form.indexProgressBar.isIndeterminate()
+                            && !form.rebuildIndexButton.isEnabled() && !form.clearIndexButton.isEnabled(), 5);
+            release.complete(null);
+            PlatformTestUtil.waitWithEventsDispatching("独立重建完成后应恢复统计和操作",
+                    () -> reload.isDone() && form.indexStatusLabel.getText().contains("files indexed")
+                            && !form.indexProgressBar.isIndeterminate()
+                            && form.rebuildIndexButton.isEnabled() && form.clearIndexButton.isEnabled(), 5);
+
+            live.reloadSnapshotExclusion = file -> { throw storageFailure("independent failure"); };
+            live.scheduleReloadAsync("independent failure", null, true);
+            PlatformTestUtil.waitWithEventsDispatching("再次独立重建失败后应标明旧索引仍在使用",
+                    () -> form.indexStatusLabel.getText().contains("independent failure")
+                            && form.indexStatusLabel.getText().contains("Stale")
+                            && form.rebuildIndexButton.isEnabled() && form.clearIndexButton.isEnabled(), 5);
+
+            live.reloadSnapshotExclusion = null;
+            live.scheduleReloadAsync("independent retry", null, true);
+            PlatformTestUtil.waitWithEventsDispatching("独立重试成功后同一表单应清除错误",
+                    () -> form.indexStatusLabel.getText().contains("files indexed")
+                            && form.rebuildIndexButton.isEnabled() && form.clearIndexButton.isEnabled(), 5);
+            assertEquals("每批只查询一次，后续进度不得重复触发刷新", initialQueries + 3, queries.get());
+        } finally {
+            form.dispose();
+            release.complete(null);
+            live.beforeCacheSwapHook = null;
+            live.reloadSnapshotExclusion = null;
+            PlatformTestUtil.waitWithEventsDispatching("等待后台重建结束", () -> !live.isReloadScheduledOrRunning(), 10);
+        }
+    }
+
     /** 已就绪后再 reload 时，终态刷新不得把按钮留在禁用 + Rebuild */
     public void testReadyStatusRefreshKeepsRebuildButtonBusyFeedback() throws Exception {
         AwesomeLinkFilter live = AwesomeLinkFilterProvider.getFilter(getProject());
@@ -1958,10 +2030,7 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
             }
             assertTrue("二次 reload 须在途", live.isReloadScheduledOrRunning());
 
-            java.lang.reflect.Method refresh = AwesomeConsoleConfigForm.class
-                    .getDeclaredMethod("refreshIndexStatusFromService", Project.class);
-            refresh.setAccessible(true);
-            refresh.invoke(form, getProject());
+            form.updateIndexStatus();
 
             boolean sawBusyText = false;
             deadline = System.currentTimeMillis() + 5000;
@@ -1988,67 +2057,581 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
         }
     }
 
-    /**
-     * 互斥须持续到 EDT onComplete；回调结束后释放，按钮可恢复。
-     */
-    public void testRebuildLockHeldUntilEdtCallback() throws Exception {
-        resetIndexOperationState();
+    /** 挂接进度监听时重建恰好失败，不能把下一次空闲查询的成功当成本轮结果。 */
+    public void testReloadFailureWhileAttachingListenerIsNotLost() {
+        CompletableFuture<Void> ready = new CompletableFuture<>();
+        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm(new IndexManagementService() {
+            @Override
+            public CompletableFuture<Void> whenCacheReady(Project project) {
+                return ready.isDone() ? CompletableFuture.completedFuture(null) : ready;
+            }
+
+            @Override
+            public boolean isReloadScheduledOrRunning(Project project) {
+                return !ready.isDone();
+            }
+
+            @Override
+            public void addReloadProgressListener(Project project, Consumer<AwesomeLinkFilter.ReloadProgress> listener) {
+                ready.completeExceptionally(new IOException("failed during attach"));
+            }
+        });
+        try {
+            form.updateIndexStatus();
+            PlatformTestUtil.waitWithEventsDispatching("设置页应显示本轮失败并允许重试",
+                    () -> "failed during attach".equals(form.indexStatusLabel.getToolTipText())
+                            && form.rebuildIndexButton.isEnabled(), 5);
+        } finally {
+            form.dispose();
+        }
+    }
+
+    public void testNewReloadSupersedesFailureDuringSubscription() {
+        CompletableFuture<Void> first = new CompletableFuture<>();
+        CompletableFuture<Void> retry = new CompletableFuture<>();
+        AtomicInteger queries = new AtomicInteger();
+        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm(new IndexManagementService() {
+            @Override
+            public CompletableFuture<Void> whenCacheReady(Project project) {
+                return queries.incrementAndGet() == 1 ? first : retry;
+            }
+
+            @Override
+            public boolean isReloadScheduledOrRunning(Project project) {
+                return !retry.isDone();
+            }
+
+            @Override
+            public void addReloadProgressListener(Project project, Consumer<AwesomeLinkFilter.ReloadProgress> listener) {
+                // 拿到第一轮 Future 后，它失败了，但此时已有下一轮在途。
+                first.completeExceptionally(new IOException("outdated error"));
+            }
+
+            @Override
+            public AwesomeLinkFilter.IndexStatistics getIndexStatistics(Project project) {
+                return new AwesomeLinkFilter.IndexStatistics(1, 1, 7, 0, 0, 0);
+            }
+        });
+        try {
+            form.updateIndexStatus();
+            PlatformTestUtil.waitWithEventsDispatching("应等待新一轮重建",
+                    () -> queries.get() >= 2 && !form.rebuildIndexButton.isEnabled(), 5);
+            retry.complete(null);
+            PlatformTestUtil.waitWithEventsDispatching("旧失败不能覆盖下一轮成功",
+                    () -> form.indexStatusLabel.getText().contains("7 files indexed")
+                            && form.rebuildIndexButton.isEnabled() && form.clearIndexButton.isEnabled(), 5);
+            assertEquals("两轮各等待一次，不应为按钮单独订阅", 2, queries.get());
+        } finally {
+            form.dispose();
+        }
+    }
+
+    public void testStaleRefreshCannotRemoveNewProgressListener() {
+        CompletableFuture<Void> first = new CompletableFuture<>();
+        CompletableFuture<Void> next = new CompletableFuture<>();
+        List<Consumer<AwesomeLinkFilter.ReloadProgress>> listeners = new CopyOnWriteArrayList<>();
+        AtomicInteger queries = new AtomicInteger();
+        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm(new IndexManagementService() {
+            @Override
+            public CompletableFuture<Void> whenCacheReady(Project project) {
+                return queries.incrementAndGet() == 1 ? first : next;
+            }
+
+            @Override
+            public boolean isReloadScheduledOrRunning(Project project) {
+                return !next.isDone();
+            }
+
+            @Override
+            public void addReloadProgressListener(Project project, Consumer<AwesomeLinkFilter.ReloadProgress> listener) {
+                listeners.add(listener);
+            }
+
+            @Override
+            public void removeReloadProgressListener(Project project, Consumer<AwesomeLinkFilter.ReloadProgress> listener) {
+                listeners.remove(listener);
+            }
+        });
+        try {
+            form.updateIndexStatus();
+            PlatformTestUtil.waitWithEventsDispatching("等待首次监听", () -> listeners.size() == 1, 5);
+            Consumer<AwesomeLinkFilter.ReloadProgress> old = listeners.get(0);
+            form.updateIndexStatus();
+            PlatformTestUtil.waitWithEventsDispatching("新刷新应替换监听",
+                    () -> listeners.size() == 1 && listeners.get(0) != old, 5);
+            first.completeExceptionally(new IOException("stale failure"));
+            listeners.get(0).accept(new AwesomeLinkFilter.ReloadProgress(14, 14, 0));
+            old.accept(new AwesomeLinkFilter.ReloadProgress(99, 99, 0));
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue();
+            assertTrue(form.indexStatusLabel.getText(), form.indexStatusLabel.getText().contains("14 files processed"));
+            assertEquals(1, listeners.size());
+            next.completeExceptionally(new IOException("latest failure"));
+            PlatformTestUtil.waitWithEventsDispatching("终态应撤销当前监听",
+                    () -> "latest failure".equals(form.indexStatusLabel.getToolTipText()) && listeners.isEmpty(), 5);
+        } finally {
+            form.dispose();
+        }
+    }
+
+    public void testManualServiceErrorIsNotReplacedByCachedSuccess() throws Exception {
+        // 项目根初始化也可能触发后台重建；先建立本用例所需的空闲成功状态。
         AwesomeLinkFilter live = AwesomeLinkFilterProvider.getFilter(getProject());
         waitUntilFutureDone(live.whenCacheReady(), 10_000, "初始缓存就绪");
-        java.util.concurrent.atomic.AtomicBoolean lockAtComplete = new java.util.concurrent.atomic.AtomicBoolean();
-        java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean();
-        IndexManagementService service = new IndexManagementService();
-        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm();
-        JFrame frame = new JFrame("r20-lock");
-        frame.add(form.mainPanel);
-        frame.pack();
-        frame.setVisible(true);
+        assertTrue(live.isCacheInitialized());
+        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm(new IndexManagementService() {
+            @Override
+            public void rebuildIndex(Project project, Component component, ProgressCallback callback) {
+                callback.onStart(OPERATION_REBUILD);
+                callback.onProgress(new AwesomeLinkFilter.ReloadProgress(12, 12, 0));
+                callback.onError(OPERATION_REBUILD, "service failed before reload");
+            }
+        });
         try {
-            service.rebuildIndex(getProject(), form.mainPanel,
-                    new IndexManagementService.ProgressCallback() {
-                        @Override
-                        public void onStart(String operationType) {
-                        }
+            form.rebuildIndexButton.doClick(0);
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue();
+            assertEquals("service failed before reload", form.indexStatusLabel.getToolTipText());
+            assertTrue(form.rebuildIndexButton.isEnabled());
+            assertFalse(form.indexProgressBar.isIndeterminate());
+        } finally {
+            form.dispose();
+        }
+    }
 
-                        @Override
-                        public void onComplete(String operationType,
-                                AwesomeLinkFilter.IndexStatistics stats, long duration) {
-                            lockAtComplete.set(service.isOperationInProgress());
-                            done.set(true);
-                        }
-
-                        @Override
-                        public void onError(String operationType, String error) {
-                            done.set(true);
-                        }
-
-                        @Override
-                        public void onRejected(String operationType, String reason) {
-                            done.set(true);
-                        }
-                    });
-            long deadline = System.currentTimeMillis() + 15_000;
-            while (System.currentTimeMillis() < deadline && !done.get()) {
-                PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue();
-                Thread.sleep(20);
+    public void testCanceledRetryRestoresPreviousError() {
+        CompletableFuture<Void> retry = new CompletableFuture<>();
+        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm(new IndexManagementService() {
+            @Override
+            public CompletableFuture<Void> whenCacheReady(Project project) {
+                return retry.isDone() ? CompletableFuture.failedFuture(new IOException("previous failure")) : retry;
             }
-            assertTrue("rebuild 须完成", done.get());
-            assertTrue("onComplete 入口互斥仍应持有", lockAtComplete.get());
-            assertFalse("EDT 回调结束后应释放互斥", service.isOperationInProgress());
+
+            @Override
+            public boolean isReloadScheduledOrRunning(Project project) {
+                return !retry.isDone();
+            }
+        });
+        try {
             form.updateIndexStatus();
-            deadline = System.currentTimeMillis() + 5000;
-            while (System.currentTimeMillis() < deadline) {
-                PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue();
-                if (form.rebuildIndexButton.isEnabled()) {
-                    break;
-                }
-                Thread.sleep(20);
+            PlatformTestUtil.waitWithEventsDispatching("等待进入重建状态",
+                    () -> !form.rebuildIndexButton.isEnabled() && form.indexProgressBar.isIndeterminate(), 5);
+            retry.cancel(false);
+            PlatformTestUtil.waitWithEventsDispatching("取消不能清除旧错误或停在重建状态",
+                    () -> "previous failure".equals(form.indexStatusLabel.getToolTipText())
+                            && form.rebuildIndexButton.isEnabled() && !form.indexProgressBar.isIndeterminate(), 5);
+        } finally {
+            form.dispose();
+        }
+    }
+
+    public void testOpeningSettingsAfterFailureWithoutPreviousIndexShowsError() throws Exception {
+        checkOpeningSettingsAfterReloadFailure(false);
+    }
+
+    public void testOpeningSettingsAfterFailedReloadShowsStaleIndex() throws Exception {
+        checkOpeningSettingsAfterReloadFailure(true);
+    }
+
+    private void checkOpeningSettingsAfterReloadFailure(boolean previousIndex) throws Exception {
+        myFixture.addFileToProject("reload/keep.ts", "export {};");
+        AwesomeLinkFilter live = AwesomeLinkFilterProvider.getFilter(getProject());
+        waitUntilFutureDone(live.whenCacheReady(), 10_000, "初始缓存就绪");
+        if (!previousIndex) {
+            live.clearCache();
+        }
+        UncheckedIOException failure = storageFailure("offline-storage");
+        live.reloadSnapshotExclusion = file -> { throw failure; };
+        try {
+            CompletableFuture<Void> reload = live.scheduleReloadAsync("automatic", null, true);
+            waitUntilFutureDone(reload, 10_000, "自动重建失败");
+            assertTrue(reload.isCompletedExceptionally());
+            waitUntilFutureDone(live.whenCacheReady(), 10_000, "队列排空");
+        } finally {
+            live.reloadSnapshotExclusion = null;
+        }
+
+        // 失败时表单尚不存在，打开后必须回显错误，不能用一次隐式重试掩盖它。
+        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm();
+        try {
+            form.updateIndexStatus();
+            PlatformTestUtil.waitWithEventsDispatching("应显示最近的失败且可重试",
+                    () -> form.indexStatusLabel.getText().contains("offline-storage")
+                            && form.rebuildIndexButton.isEnabled(), 5);
+            assertEquals(previousIndex, form.indexStatusLabel.getText().contains("Stale"));
+            assertEquals("Error", form.indexProgressLegendLabel.getText());
+            assertFalse(live.isReloadScheduledOrRunning());
+
+            if (previousIndex) {
+                live.scheduleReloadAsync("retry", null, true).get(10, TimeUnit.SECONDS);
+            } else {
+                live.clearCache();
             }
-            assertTrue("正常重建后 Rebuild 可点", form.rebuildIndexButton.isEnabled());
+            form.updateIndexStatus();
+            PlatformTestUtil.waitWithEventsDispatching("重建成功或清除后应清除错误",
+                    () -> form.indexStatusLabel.getText().contains("files indexed"), 5);
+        } finally {
+            form.dispose();
+        }
+    }
+
+    public void testCompletedRetrySupersedesErrorBeforeUiDelivery() throws Exception {
+        myFixture.addFileToProject("reload/fast-retry.ts", "export {};");
+        AwesomeLinkFilter live = AwesomeLinkFilterProvider.getFilter(getProject());
+        waitUntilFutureDone(live.whenCacheReady(), 10_000, "初始缓存就绪");
+        live.reloadSnapshotExclusion = file -> { throw storageFailure("outdated failure"); };
+        try {
+            waitUntilFutureDone(live.scheduleReloadAsync("first failure", null, true), 10_000, "首次失败");
+            assertTrue(live.whenCacheReady().isCompletedExceptionally());
+        } finally {
+            live.reloadSnapshotExclusion = null;
+        }
+
+        AtomicInteger retries = new AtomicInteger();
+        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm(new IndexManagementService() {
+            @Override
+            public CompletableFuture<Void> whenCacheReady(Project project) {
+                CompletableFuture<Void> result = super.whenCacheReady(project);
+                if (result.isCompletedExceptionally() && retries.incrementAndGet() == 1) {
+                    // 读取旧失败后，下一轮在 EDT 处理结果之前已经成功，单查 busy 无法发现。
+                    live.scheduleReloadAsync("fast retry", null, true).orTimeout(5, TimeUnit.SECONDS).join();
+                }
+                return result;
+            }
+        });
+        try {
+            form.updateIndexStatus();
+            PlatformTestUtil.waitWithEventsDispatching("旧错误不能覆盖已经完成的重试",
+                    () -> form.indexStatusLabel.getText().contains("files indexed")
+                            && form.rebuildIndexButton.isEnabled(), 10);
+            assertEquals(1, retries.get());
+        } finally {
+            form.dispose();
+        }
+    }
+
+    public void testManualRetryCancelledByPlatformPreservesFailure() throws Exception {
+        checkManualRetryCancellation(new ProcessCanceledException());
+    }
+
+    public void testManualRetryCancelledDuringTraversalPreservesFailure() throws Exception {
+        checkManualRetryCancellation(new CancellationException("cancel during scan"));
+    }
+
+    private List<Notification> collectIndexNotifications() {
+        List<Notification> notifications = new CopyOnWriteArrayList<>();
+        // notify(project) 发布在项目总线上，订阅应用总线会让“没有通知”的断言假通过。
+        getProject().getMessageBus().connect(getTestRootDisposable())
+                .subscribe(Notifications.TOPIC, new Notifications() {
+                    @Override
+                    public void notify(@NotNull Notification notification) {
+                        // 自动初始化提示和手动操作共用通知组，不能把前者当成手动重建成功。
+                        if ("Awesome Console X".equals(notification.getGroupId())
+                                && notification.getTitle().contains("Index Management")) {
+                            notifications.add(notification);
+                        }
+                    }
+                });
+        return notifications;
+    }
+
+    /** 从真实按钮触发重试，验证扫描取消不会替换索引、覆盖上次失败或发出误导通知。 */
+    private void checkManualRetryCancellation(CancellationException cancellation) throws Exception {
+        resetIndexOperationState();
+        myFixture.addFileToProject("reload/cancel.ts", "export {};");
+        AwesomeLinkFilter live = AwesomeLinkFilterProvider.getFilter(getProject());
+        waitUntilFutureDone(live.whenCacheReady(), 10_000, "初始缓存就绪");
+        long previousTime = live.getIndexStatistics().getLastRebuildTime();
+        assertTrue(previousTime > 0);
+        IndexManagementService service = new IndexManagementService();
+        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm(service);
+        boolean originalNotify = storage.showNotifications;
+        try {
+            UncheckedIOException failure = storageFailure("original-storage-failure");
+            live.reloadSnapshotExclusion = file -> { throw failure; };
+            CompletableFuture<Void> failed = live.scheduleReloadAsync("baseline failure", null, true);
+            waitUntilFutureDone(failed, 10_000, "记录上一次真实失败");
+            assertSame(failure, failed.exceptionNow());
+
+            storage.showNotifications = true;
+            List<Notification> notifications = collectIndexNotifications();
+            AtomicInteger attempts = new AtomicInteger();
+            live.reloadSnapshotExclusion = file -> {
+                attempts.incrementAndGet();
+                throw cancellation;
+            };
+            form.rebuildIndexButton.doClick(0);
+            PlatformTestUtil.waitWithEventsDispatching("取消后同一表单应恢复之前的失败状态",
+                    () -> !service.isOperationInProgress() && form.rebuildIndexButton.isEnabled()
+                            && form.clearIndexButton.isEnabled() && !form.indexProgressBar.isIndeterminate()
+                            && form.indexStatusLabel.getText().contains("original-storage-failure"), 10);
+            assertEquals(1, attempts.get());
+            assertEquals(previousTime, live.getIndexStatistics().getLastRebuildTime());
+            assertEquals(failure.getMessage(), live.whenCacheReady().exceptionNow().getMessage());
+            assertTrue("取消不应发送成功或失败通知：" + notifications, notifications.isEmpty());
+        } finally {
+            live.reloadSnapshotExclusion = null;
+            storage.showNotifications = originalNotify;
+            form.dispose();
+            resetIndexOperationState();
+        }
+    }
+
+    /** 手动请求只等本轮，设置页要跟踪到队列排空，不能把第一轮的失败留在成功结果上。 */
+    public void testManualFailureFollowedByQueuedSuccessRefreshesSameForm() throws Exception {
+        resetIndexOperationState();
+        myFixture.addFileToProject("reload/queued-success.ts", "export {};");
+        AwesomeLinkFilter live = AwesomeLinkFilterProvider.getFilter(getProject());
+        waitUntilFutureDone(live.whenCacheReady(), 10_000, "初始缓存就绪");
+        IndexManagementService service = new IndexManagementService();
+        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm(service);
+        CompletableFuture<Void> retry = new CompletableFuture<>();
+        try {
+            live.reloadSnapshotExclusion = file -> {
+                live.reloadSnapshotExclusion = null;
+                live.scheduleReloadAsync("queued retry", null, true).thenRun(() -> retry.complete(null));
+                throw storageFailure("superseded manual failure");
+            };
+            form.rebuildIndexButton.doClick(0);
+            waitUntilFutureDone(retry, 10_000, "排队重试成功");
+            PlatformTestUtil.waitWithEventsDispatching("原表单应显示队列的最终结果",
+                    () -> !service.isOperationInProgress() && form.indexStatusLabel.getText().contains("files indexed")
+                            && form.rebuildIndexButton.isEnabled() && form.clearIndexButton.isEnabled(), 5);
+        } finally {
+            live.reloadSnapshotExclusion = null;
+            form.dispose();
+            resetIndexOperationState();
+        }
+    }
+
+    /** 真实手动重建链路：Filter 记录一次，服务仍通知表单失败并释放互斥。 */
+    public void testManualRebuildLogsStorageFailureOnce() throws Exception {
+        resetIndexOperationState();
+        myFixture.addFileToProject("reload/warn-once.ts", "export {};");
+        AwesomeLinkFilter live = AwesomeLinkFilterProvider.getFilter(getProject());
+        waitUntilFutureDone(live.whenCacheReady(), 10_000, "初始缓存就绪");
+        UncheckedIOException failure = storageFailure("manual-storage-failure");
+        AtomicInteger warnings = new AtomicInteger();
+        IndexManagementService service = new IndexManagementService();
+        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm(service);
+        live.reloadSnapshotExclusion = file -> { throw failure; };
+        try {
+            LoggedErrorProcessor.executeWith(new LoggedErrorProcessor() {
+                @Override
+                public boolean processWarn(String category, String message, Throwable t) {
+                    if (t == failure || (t != null && t.getCause() == failure)) {
+                        warnings.incrementAndGet();
+                        return false;
+                    }
+                    return super.processWarn(category, message, t);
+                }
+            }, () -> {
+                form.rebuildIndexButton.doClick(0);
+                PlatformTestUtil.waitWithEventsDispatching("手动重建失败应回到可重试状态",
+                        () -> !service.isOperationInProgress() && form.rebuildIndexButton.isEnabled()
+                                && form.indexStatusLabel.getText().contains("manual-storage-failure"), 10);
+            });
+            assertEquals(1, warnings.get());
+        } finally {
+            live.reloadSnapshotExclusion = null;
+            form.dispose();
+            resetIndexOperationState();
+        }
+    }
+
+    /** 只在后台取 Filter 时模拟项目关闭或平台取消，保留真实的受理、调度、回调和互斥。 */
+    private static Project closingProject(boolean cancel) {
+        return (Project) java.lang.reflect.Proxy.newProxyInstance(Project.class.getClassLoader(),
+                new Class<?>[]{Project.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "isDisposed" -> {
+                        if (ApplicationManager.getApplication().isDispatchThread()) yield false;
+                        if (cancel) throw new ProcessCanceledException();
+                        yield true;
+                    }
+                    case "getLocationHash", "getName", "toString" -> "closing-project";
+                    default -> throw new AssertionError(method);
+                });
+    }
+
+    public void testClearCancellationRestoresSameForm() throws Exception {
+        resetIndexOperationState();
+        IndexManagementService service = new IndexManagementService() {
+            @Override
+            public void clearIndex(Project project, Component component, ProgressCallback callback) {
+                super.clearIndex(closingProject(true), component, callback);
+            }
+        };
+        TestDialog previous = TestDialogManager.setTestDialog(TestDialog.YES);
+        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm(service);
+        try {
+            form.clearIndexButton.doClick(0);
+            PlatformTestUtil.waitWithEventsDispatching("取消清理后同一表单应恢复统计和操作",
+                    () -> !service.isOperationInProgress() && form.rebuildIndexButton.isEnabled()
+                            && form.clearIndexButton.isEnabled() && form.indexStatusLabel.getText().contains("files indexed"), 5);
+        } finally {
+            form.dispose();
+            TestDialogManager.setTestDialog(previous);
+        }
+    }
+
+    public void testProjectCloseCancelsAcceptedOperations() throws Exception {
+        resetIndexOperationState();
+        IndexManagementService service = new IndexManagementService();
+        List<String> events = new CopyOnWriteArrayList<>();
+        IndexManagementService.ProgressCallback callback = new IndexManagementService.ProgressCallback() {
+            @Override public void onStart(String type) { events.add("start:" + type); }
+            @Override public void onCancelled(String type) { events.add("cancel:" + type); }
+            @Override public void onError(String type, String error) { events.add(error); }
+            @Override public void onComplete(String type, AwesomeLinkFilter.IndexStatistics stats, long ms) {
+                events.add("complete:" + type);
+            }
+        };
+        try {
+            Project closing = closingProject(false);
+            service.rebuildIndex(closing, null, callback);
+            PlatformTestUtil.waitWithEventsDispatching("重建释放互斥", () -> !service.isOperationInProgress(), 5);
+            service.clearIndex(closing, null, callback);
+            PlatformTestUtil.waitWithEventsDispatching("清理释放互斥", () -> !service.isOperationInProgress(), 5);
+            assertEquals(List.of("start:rebuild", "cancel:rebuild", "start:clear", "cancel:clear"), events);
         } finally {
             resetIndexOperationState();
-            frame.dispose();
+        }
+    }
+
+    /** 设置页关闭后收到失败回调，不能再触发平台的 logger.error 或更新已销毁的 UI。 */
+    public void testDisposedFormIgnoresIndexFailures() throws Exception {
+        class PendingOperation extends IndexManagementService {
+            ProgressCallback pending;
+
+            @Override
+            public void rebuildIndex(Project project, Component component, ProgressCallback callback) {
+                pending = callback;
+                callback.onStart(OPERATION_REBUILD);
+            }
+
+            @Override
+            public void clearIndex(Project project, Component component, ProgressCallback callback) {
+                pending = callback;
+                callback.onStart(OPERATION_CLEAR);
+            }
+        }
+        TestDialog previous = TestDialogManager.setTestDialog(TestDialog.YES);
+        try {
+            for (String operation : List.of(IndexManagementService.OPERATION_REBUILD,
+                    IndexManagementService.OPERATION_CLEAR)) {
+                PendingOperation service = new PendingOperation();
+                AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm(service);
+                try {
+                    if (IndexManagementService.OPERATION_REBUILD.equals(operation)) {
+                        form.rebuildIndexButton.doClick(0);
+                    } else {
+                        form.clearIndexButton.doClick(0);
+                    }
+                    assertNotNull(operation, service.pending);
+                } finally {
+                    form.dispose();
+                }
+                String status = form.indexStatusLabel.getText();
+                service.pending.onError(operation, "cannot create .lock");
+                assertEquals(operation, status, form.indexStatusLabel.getText());
+            }
+        } finally {
+            TestDialogManager.setTestDialog(previous);
+        }
+    }
+
+    public void testRebuildLockHeldUntilEdtCallback() throws Exception {
+        checkReopenedSettings(false);
+    }
+
+    public void testReopenedSettingsRefreshAfterPendingClear() throws Exception {
+        checkReopenedSettings(true);
+    }
+
+    /** 旧窗口尚未释放互斥时，新窗口的首次查询在返回 Future 之前就被平台取消。 */
+    public void testReopenedSettingsRecoverAfterSynchronousStatusCancellation() throws Exception {
+        resetIndexOperationState();
+        IndexManagementService owner = new IndexManagementService();
+        AtomicInteger queries = new AtomicInteger();
+        AwesomeConsoleConfigForm reopened = new AwesomeConsoleConfigForm(new IndexManagementService() {
+            @Override
+            public CompletableFuture<Void> whenCacheReady(Project project) {
+                if (queries.incrementAndGet() == 1) throw new ProcessCanceledException();
+                return super.whenCacheReady(project);
+            }
+        });
+        try {
+            owner.clearIndex(getProject(), null, new IndexManagementService.ProgressCallback() {
+                @Override public void onStart(String type) {}
+                @Override public void onError(String type, String error) { fail(error); }
+                @Override public void onComplete(String type, AwesomeLinkFilter.IndexStatistics stats, long duration) {
+                    reopened.updateIndexStatus();
+                    PlatformTestUtil.waitWithEventsDispatching("等待新窗口首次查询", () -> queries.get() > 0, 5);
+                    assertFalse(reopened.rebuildIndexButton.isEnabled());
+                    assertFalse(reopened.clearIndexButton.isEnabled());
+                }
+            });
+            PlatformTestUtil.waitWithEventsDispatching("等待旧窗口释放互斥", () -> !owner.isOperationInProgress(), 5);
+            PlatformTestUtil.waitWithEventsDispatching("查询取消后应自动恢复按钮并读取清理后的统计",
+                    () -> reopened.rebuildIndexButton.isEnabled() && reopened.clearIndexButton.isEnabled()
+                            && reopened.indexStatusLabel.getText().contains(": 0 files indexed"), 5);
+            assertEquals("互斥释放后只需补查一次", 2, queries.get());
+        } finally {
+            reopened.dispose();
+            resetIndexOperationState();
+        }
+    }
+
+    /** 用真实操作的完成回调保持互斥，模拟新窗口拿到清理前的统计、释放后重新读取。 */
+    private void checkReopenedSettings(boolean clear) throws Exception {
+        resetIndexOperationState();
+        if (clear) myFixture.addFileToProject("reload/before-clear.ts", "export {};");
+        AwesomeLinkFilter live = AwesomeLinkFilterProvider.getFilter(getProject());
+        waitUntilFutureDone(live.whenCacheReady(), 10_000, "初始缓存就绪");
+        AwesomeLinkFilter.IndexStatistics before = live.getIndexStatistics();
+        if (clear) assertTrue(before.getTotalCachedFiles() > 0);
+        IndexManagementService service = new IndexManagementService();
+        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm();
+        AwesomeConsoleConfigForm reopened = new AwesomeConsoleConfigForm(new IndexManagementService() {
+            @Override
+            public AwesomeLinkFilter.IndexStatistics getIndexStatistics(Project project) {
+                return clear && isOperationInProgress() ? before : super.getIndexStatistics(project);
+            }
+        });
+        CompletableFuture<Boolean> done = new CompletableFuture<>();
+        IndexManagementService.ProgressCallback callback = new IndexManagementService.ProgressCallback() {
+            @Override public void onStart(String type) {}
+            @Override public void onError(String type, String error) { done.completeExceptionally(new AssertionError(error)); }
+            @Override public void onRejected(String type, String reason) { done.completeExceptionally(new AssertionError(reason)); }
+
+            @Override
+            public void onComplete(String type, AwesomeLinkFilter.IndexStatistics stats, long duration) {
+                boolean locked = service.isOperationInProgress();
+                form.dispose();
+                reopened.updateIndexStatus();
+                String expected = ": " + stats.getTotalCachedFiles() + " files indexed";
+                PlatformTestUtil.waitWithEventsDispatching("新窗口显示当前统计，但须等旧操作释放互斥",
+                        () -> reopened.indexStatusLabel.getText().contains(expected)
+                                && !reopened.rebuildIndexButton.isEnabled() && !reopened.clearIndexButton.isEnabled(), 5);
+                done.complete(locked);
+            }
+        };
+        if (clear) service.clearIndex(getProject(), form.mainPanel, callback);
+        else service.rebuildIndex(getProject(), form.mainPanel, callback);
+        LaterInvocator.enterModal(reopened);
+        try {
+            PlatformTestUtil.waitWithEventsDispatching("新模态窗口内也须完成旧操作", done::isDone, 5);
+            assertTrue("进入完成回调时仍应持有互斥", done.join());
+            assertFalse("完成回调结束后应释放互斥", service.isOperationInProgress());
+            PlatformTestUtil.waitWithEventsDispatching("旧操作结束后新窗口应恢复按钮",
+                    () -> reopened.rebuildIndexButton.isEnabled() && reopened.clearIndexButton.isEnabled(), 5);
+            if (clear) {
+                assertTrue(reopened.indexStatusLabel.getText().contains(": 0 files indexed"));
+                assertEquals("0%", reopened.indexProgressLegendLabel.getText());
+            }
+        } finally {
+            LaterInvocator.leaveModal(reopened);
             form.dispose();
+            reopened.dispose();
+            resetIndexOperationState();
         }
     }
 
@@ -2063,7 +2646,6 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
         boolean originalNotify = storage.showNotifications;
         CountDownLatch releaseSwap = new CountDownLatch(1);
         List<String> events = new CopyOnWriteArrayList<>();
-        List<Notification> notifications = new CopyOnWriteArrayList<>();
         AwesomeLinkFilter live = null;
         try {
             storage.showNotifications = true;
@@ -2083,14 +2665,7 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
                 }
             };
 
-            ApplicationManager.getApplication().getMessageBus()
-                    .connect(getTestRootDisposable())
-                    .subscribe(Notifications.TOPIC, new Notifications() {
-                        @Override
-                        public void notify(@NotNull Notification notification) {
-                            notifications.add(notification);
-                        }
-                    });
+            List<Notification> notifications = collectIndexNotifications();
 
             java.util.concurrent.atomic.AtomicReference<Throwable> thrown = new java.util.concurrent.atomic.AtomicReference<>();
             Thread rebuildThread = new Thread(() -> {
@@ -2110,64 +2685,63 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
             resetIndexOperationState();
             Component component = new JPanel();
             IndexManagementService service = new IndexManagementService();
-            service.rebuildIndex(getProject(), component,
-                    new IndexManagementService.ProgressCallback() {
-                        @Override
-                        public void onStart(String operationType) {
-                            events.add("start");
-                        }
-
-                        @Override
-                        public void onComplete(String operationType,
-                                AwesomeLinkFilter.IndexStatistics stats, long duration) {
-                            events.add("complete");
-                        }
-
-                        @Override
-                        public void onError(String operationType, String error) {
-                            events.add("error:" + error);
-                        }
-
-                        @Override
-                        public void onRejected(String operationType, String reason) {
-                            events.add("rejected:" + reason);
-                        }
-                    });
-
-            long waitUntil = System.currentTimeMillis() + 3000;
-            while (System.currentTimeMillis() < waitUntil && service.isOperationInProgress()) {
-                Thread.sleep(20);
-            }
-            assertFalse("超时后互斥旗标应释放", service.isOperationInProgress());
-            assertFalse("超时不得 onComplete，events=" + events, events.contains("complete"));
-            assertFalse("超时不得走 rejected，events=" + events,
-                    events.stream().anyMatch(e -> e.startsWith("rejected:")));
-            for (Notification notification : notifications) {
-                assertFalse(
-                        "超时不得发成功 INFORMATION：" + notification.getContent(),
-                        notification.getType() == NotificationType.INFORMATION
-                                && notification.getContent() != null
-                                && notification.getContent().contains("successfully")
-                );
-            }
-
-            releaseSwap.countDown();
-            waitUntilFutureDone(filterToRebuild.whenCacheReady(), 10_000, "释放闩锁后缓存就绪");
-            AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm();
-            try {
-                form.updateIndexStatus();
-                String statusText = "";
-                long deadline = System.currentTimeMillis() + 5000;
-                while (System.currentTimeMillis() < deadline) {
-                    PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue();
-                    statusText = form.indexStatusLabel.getText();
-                    if (statusText != null && statusText.contains("files indexed")) {
-                        break;
+            // 等待超时是警告，未实现 onTimeout 的调用方仍能通过 onError 获知超时。
+            AtomicInteger warnings = new AtomicInteger();
+            LoggedErrorProcessor.executeWith(new LoggedErrorProcessor() {
+                @Override
+                public boolean processWarn(String category, String message, Throwable t) {
+                    if (thrown.get().getMessage().equals(message)) {
+                        warnings.incrementAndGet();
+                        return false;
                     }
-                    Thread.sleep(50);
+                    return super.processWarn(category, message, t);
                 }
-                assertTrue("释放闩锁后正常重建仍应显示 files indexed，got: " + statusText,
-                        statusText != null && statusText.contains("files indexed"));
+            }, () -> {
+                service.rebuildIndex(getProject(), component, new IndexManagementService.ProgressCallback() {
+                    @Override
+                    public void onStart(String operationType) {
+                        events.add("start");
+                    }
+
+                    @Override
+                    public void onComplete(String operationType,
+                            AwesomeLinkFilter.IndexStatistics stats, long duration) {
+                        events.add("complete");
+                    }
+
+                    @Override
+                    public void onError(String operationType, String error) {
+                        events.add("error:" + error);
+                    }
+
+                    @Override
+                    public void onRejected(String operationType, String reason) {
+                        events.add("rejected:" + reason);
+                    }
+                });
+                PlatformTestUtil.waitWithEventsDispatching("超时后互斥应释放",
+                        () -> !service.isOperationInProgress(), 5);
+            });
+            assertEquals(1, warnings.get());
+            assertEquals(List.of("start", "error:" + thrown.get().getMessage()), events);
+            assertEquals("超时只应发送一次警告", List.of(NotificationType.WARNING),
+                    notifications.stream().map(Notification::getType).toList());
+
+            resetIndexOperationState();
+            AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm(service);
+            try {
+                form.rebuildIndexButton.doClick(0);
+                PlatformTestUtil.waitWithEventsDispatching("显示超时后，后台重建期间按钮仍应禁用",
+                        () -> !service.isOperationInProgress() && form.indexStatusLabel.getText().contains("timed out")
+                                && !form.rebuildIndexButton.isEnabled() && !form.clearIndexButton.isEnabled(), 5);
+                assertFalse("等待超时不是索引失败", form.indexStatusLabel.getText().contains("Error"));
+                assertTrue(form.indexProgressBar.isIndeterminate());
+                releaseSwap.countDown();
+                waitUntilFutureDone(filterToRebuild.whenCacheReady(), 10_000, "释放闩锁后缓存就绪");
+                PlatformTestUtil.waitWithEventsDispatching("发起重建的表单应自动显示后台成功结果",
+                        () -> form.indexStatusLabel.getText().contains("files indexed")
+                                && form.rebuildIndexButton.isEnabled() && form.clearIndexButton.isEnabled()
+                                && !form.indexProgressBar.isIndeterminate(), 5);
             } finally {
                 form.dispose();
             }
@@ -2190,23 +2764,15 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
         try {
             storage.showNotifications = true;
             resetIndexOperationState();
-            Field lastRebuild = IndexManagementService.class.getDeclaredField("LAST_REBUILD_TIME");
-            lastRebuild.setAccessible(true);
-            @SuppressWarnings("unchecked")
-            Map<String, Long> lastRebuildTime = (Map<String, Long>) lastRebuild.get(null);
-            // 还剩约 750ms：整数除法会得到 0，ceil 应为 1。
+            Map<String, Long> lastRebuildTime = rebuildTimes();
+            List<Notification> notifications = collectIndexNotifications();
+            // 还剩约 750ms：验证用户看到的剩余时间，而不是反射调用内部计算方法。
             lastRebuildTime.put(getProject().getLocationHash(),
                     System.currentTimeMillis() - (5000 - 750));
-
-            java.lang.reflect.Method remaining = IndexManagementService.class
-                    .getDeclaredMethod("remainingRebuildCooldownSeconds",
-                            com.intellij.openapi.project.Project.class);
-            remaining.setAccessible(true);
-            long seconds = (Long) remaining.invoke(null, getProject());
-            assertTrue("1–999ms 剩余应向上取整为至少 1 秒，got: " + seconds, seconds >= 1);
-
             IndexManagementService service = new IndexManagementService();
             assertFalse("不足 1s 剩余仍须拒绝重建", service.checkRebuildInterval(getProject()));
+            assertTrue("不足 1 秒时应提示等待 1 秒",
+                    notifications.stream().anyMatch(n -> n.getContent().contains("Please wait 1 second")));
 
             lastRebuildTime.put(getProject().getLocationHash(),
                     System.currentTimeMillis() - 5000);
@@ -2433,10 +2999,7 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
         boolean originalSearchFiles = storage.searchFiles;
         AwesomeConsoleConfig config = new AwesomeConsoleConfig();
         try {
-            config.createComponent();
-            Field formField = AwesomeConsoleConfig.class.getDeclaredField("form");
-            formField.setAccessible(true);
-            AwesomeConsoleConfigForm form = (AwesomeConsoleConfigForm) formField.get(config);
+            AwesomeConsoleConfigForm form = createForm(config);
             AwesomeLinkFilter providerFilter = AwesomeLinkFilterProvider.getFilter(getProject());
             waitUntilFutureDone(providerFilter.whenCacheReady(), 10_000, "Apply 前缓存就绪");
             long readyUntil = System.currentTimeMillis() + 5000;
@@ -2483,10 +3046,7 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
         String originalText = storage.getIgnorePatternText();
         AwesomeConsoleConfig config = new AwesomeConsoleConfig();
         try {
-            config.createComponent();
-            Field formField = AwesomeConsoleConfig.class.getDeclaredField("form");
-            formField.setAccessible(true);
-            AwesomeConsoleConfigForm form = (AwesomeConsoleConfigForm) formField.get(config);
+            AwesomeConsoleConfigForm form = createForm(config);
 
             storage.useIgnorePattern = true;
             storage.setIgnorePatternText("old-pattern");
@@ -2524,56 +3084,39 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
         }
     }
 
-    /**
-     * rebuild 被冷却拒绝时不得递增 indexUiGeneration，否则在飞回调会因代次过期被丢弃。
-     */
-    public void testRebuildRejectionDoesNotIncrementGeneration() throws Exception {
+    /** 冷却拒绝不能丢掉已经开始、尚未回写的统计查询。 */
+    public void testRebuildRejectionPreservesPendingStatus() throws Exception {
         resetIndexOperationState();
         AwesomeLinkFilter live = AwesomeLinkFilterProvider.getFilter(getProject());
         waitUntilFutureDone(live.whenCacheReady(), 10_000, "初始缓存就绪");
 
-        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm();
-        JFrame frame = new JFrame("r35-gen");
-        frame.add(form.mainPanel);
-        frame.pack();
-        frame.setVisible(true);
-        try {
-            Field genField = AwesomeConsoleConfigForm.class.getDeclaredField("indexUiGeneration");
-            genField.setAccessible(true);
-            java.util.concurrent.atomic.AtomicLong generation =
-                    (java.util.concurrent.atomic.AtomicLong) genField.get(form);
-            long before = generation.get();
-
-            Field lastRebuild = IndexManagementService.class.getDeclaredField("LAST_REBUILD_TIME");
-            lastRebuild.setAccessible(true);
-            @SuppressWarnings("unchecked")
-            Map<String, Long> lastRebuildTime = (Map<String, Long>) lastRebuild.get(null);
-            lastRebuildTime.put(getProject().getLocationHash(), System.currentTimeMillis());
-
-            form.rebuildIndexButton.doClick();
-            long deadline = System.currentTimeMillis() + 3000;
-            while (System.currentTimeMillis() < deadline) {
-                PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue();
-                Thread.sleep(20);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        AtomicInteger queries = new AtomicInteger();
+        IndexManagementService service = new IndexManagementService() {
+            @Override
+            public AwesomeLinkFilter.IndexStatistics getIndexStatistics(Project project) {
+                queries.incrementAndGet();
+                release.orTimeout(10, TimeUnit.SECONDS).join();
+                return new AwesomeLinkFilter.IndexStatistics(1, 1, 7, 0, 0, 0);
             }
-            assertEquals("拒绝不得递增 generation，before=" + before + " after=" + generation.get(),
-                    before, generation.get());
-            assertTrue("拒绝后 Rebuild 仍可点", form.rebuildIndexButton.isEnabled());
+        };
+        AwesomeConsoleConfigForm form = new AwesomeConsoleConfigForm(service);
+        try {
+            form.updateIndexStatus();
+            PlatformTestUtil.waitWithEventsDispatching("等待统计查询开始", () -> queries.get() == 1, 5);
+            assertTrue(service.checkRebuildInterval(getProject()));
+            long revision = live.getReloadRevision();
+            form.rebuildIndexButton.doClick(0);
+            PlatformTestUtil.waitWithEventsDispatching("冷却拒绝后应恢复按钮", form.rebuildIndexButton::isEnabled, 3);
+            assertEquals("拒绝后不应调度重建", revision, live.getReloadRevision());
+            release.complete(null);
+            PlatformTestUtil.waitWithEventsDispatching("原查询的结果仍应显示",
+                    () -> form.indexStatusLabel.getText().contains("7 files indexed"), 5);
+            assertEquals("拒绝不应重启统计查询", 1, queries.get());
         } finally {
-            resetIndexOperationState();
-            frame.dispose();
+            release.complete(null);
             form.dispose();
-        }
-    }
-
-    @SuppressWarnings("unchecked")
-    private static void evictProviderFilter(Project project) throws Exception {
-        Field field = AwesomeLinkFilterProvider.class.getDeclaredField("cache");
-        field.setAccessible(true);
-        Map<Project, Filter[]> cache = (Map<Project, Filter[]>) field.get(null);
-        Filter[] removed = cache.remove(project);
-        if (removed != null && removed.length > 0 && removed[0] instanceof AwesomeLinkFilter) {
-            Disposer.dispose((AwesomeLinkFilter) removed[0]);
+            resetIndexOperationState();
         }
     }
 
@@ -2587,13 +3130,8 @@ public class AwesomeConsoleConfigTest extends BasePlatformTestCase {
         assertTrue(what + " 超时未完成", future.isDone());
     }
 
-    @SuppressWarnings("unchecked")
-    private static void resetIndexOperationState() throws Exception {
-        Field inProgress = IndexManagementService.class.getDeclaredField("OPERATION_IN_PROGRESS");
-        inProgress.setAccessible(true);
-        ((java.util.concurrent.atomic.AtomicBoolean) inProgress.get(null)).set(false);
-        Field lastRebuild = IndexManagementService.class.getDeclaredField("LAST_REBUILD_TIME");
-        lastRebuild.setAccessible(true);
-        ((Map<String, Long>) lastRebuild.get(null)).clear();
+    private static void resetIndexOperationState() throws ReflectiveOperationException {
+        assertFalse("上一次操作应已释放互斥", new IndexManagementService().isOperationInProgress());
+        rebuildTimes().clear();
     }
 }

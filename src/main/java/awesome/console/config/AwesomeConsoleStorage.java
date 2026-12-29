@@ -10,6 +10,8 @@ import com.intellij.util.xmlb.XmlSerializerUtil;
 import com.intellij.util.xmlb.annotations.Transient;
 import java.awt.Color;
 import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -19,16 +21,14 @@ import org.jetbrains.annotations.Nullable;
 
 /**
  * Awesome Console 配置存储类
- * 负责持久化插件的配置信息，存储在 awesomeconsole.xml 文件中
+ * 负责持久化插件的配置信息，存储在 awesomeconsolex.xml 文件中
  * 实现了 PersistentStateComponent 接口以支持配置的保存和加载
- * 
+ *
  * @see <a href="https://plugins.jetbrains.com/docs/intellij/persisting-state-of-components.html">Persisting State of Components</a>
  */
 @State(
-    name = "Awesome Console Config",
-    storages = {
-        @Storage(value = "awesomeconsole.xml", roamingType = RoamingType.DISABLED)
-    }
+    name = "Awesome Console X Config",
+    storages = @Storage(value = "awesomeconsolex.xml", roamingType = RoamingType.DISABLED)
 )
 public class AwesomeConsoleStorage implements PersistentStateComponent<AwesomeConsoleStorage>, AwesomeConsoleDefaults {
 
@@ -144,6 +144,13 @@ public class AwesomeConsoleStorage implements PersistentStateComponent<AwesomeCo
     @Override
     public void loadState(@NotNull AwesomeConsoleStorage state) {
         XmlSerializerUtil.copyBean(state, this);
+        LINE_MAX_LENGTH = effectiveLineMaxLength();
+    }
+
+    /** 持久化配置可能绕过表单校验，分块步长必须为正数。 */
+    public int effectiveLineMaxLength() {
+        int length = LINE_MAX_LENGTH;
+        return length > 0 ? length : DEFAULT_LINE_MAX_LENGTH;
     }
 
     /**
@@ -211,15 +218,25 @@ public class AwesomeConsoleStorage implements PersistentStateComponent<AwesomeCo
         return fileTypes;
     }
 
-    /**
-     * 设置文件类型列表
-     * 会自动将字符串转换为小写并分割为Set
-     * 
-     * @param fileTypes 文件类型列表（逗号分隔）
-     */
-    public void setFileTypes(String fileTypes) {
-        this.fileTypeSet = Set.of(fileTypes.toLowerCase().split(","));
-        this.fileTypes = fileTypes;
+    /** 缺失时使用默认值；用户主动清空时保留空列表。按首次出现顺序去重。 */
+    public void setFileTypes(@Nullable String fileTypes) {
+        applyFileTypes(parseFileTypes(fileTypes));
+    }
+
+    static Set<String> parseFileTypes(@Nullable String fileTypes) {
+        Set<String> types = new LinkedHashSet<>();
+        for (String entry : Objects.requireNonNullElse(fileTypes, DEFAULT_FILE_TYPES).split(",")) {
+            String type = entry.strip().toLowerCase(Locale.ROOT);
+            if (!type.isEmpty()) {
+                types.add(type);
+            }
+        }
+        return Collections.unmodifiableSet(types);
+    }
+
+    void applyFileTypes(Set<String> types) {
+        this.fileTypeSet = types;
+        this.fileTypes = String.join(",", types);
     }
 
     /**

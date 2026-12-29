@@ -5,6 +5,7 @@ import static awesome.console.util.FileUtils.isUnixAbsolutePath;
 import static awesome.console.util.FileUtils.isWindowsAbsolutePath;
 
 import awesome.console.config.AwesomeConsoleConfigListener;
+import awesome.console.config.AwesomeConsoleDefaults;
 import awesome.console.config.AwesomeConsoleStorage;
 import awesome.console.match.FileLinkMatch;
 import awesome.console.match.URLLinkMatch;
@@ -29,9 +30,10 @@ import com.intellij.openapi.project.DumbAware;
 import com.intellij.openapi.project.DumbService;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.Disposable;
+import com.intellij.openapi.roots.ModuleRootEvent;
+import com.intellij.openapi.roots.ModuleRootListener;
 import com.intellij.openapi.roots.ProjectRootManager;
 import com.intellij.openapi.util.text.StringUtil;
-import com.intellij.openapi.module.Module;
 import com.intellij.openapi.module.ModuleManager;
 import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.roots.ModuleRootManager;
@@ -76,6 +78,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Awesome Link Filter 核心过滤器类
@@ -263,12 +266,16 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		Pattern.UNICODE_CHARACTER_CLASS
     );
 
+	private static final String URL_PATH_CHAR = "[-.!~*\\\\()\\w;/?:@&=+$,%#]";
+	private static final Pattern URL_CONTINUATION = Pattern.compile(
+			URL_PATH_CHAR + "|[" + DWC + "\\x1B]", Pattern.UNICODE_CHARACTER_CLASS);
+
 	/** URL 匹配模式 */
 	// 定义公共静态final模式，编译 URL 正则表达式
 	// 匹配各种协议的 URL（http、https、ftp、file、jar 等）
-	// 捕获组 protocol 和 path 用于提取协议和路径部分
+	// 不从连续字母中间重试协议；路径用占有量词，跨块长地址不递归回溯。
 	public static final Pattern URL_PATTERN = Pattern.compile(
-		"(?<link>[(']?(?<protocol>((jar:)?([a-zA-Z]+):)([/\\\\~]))(?<path>([-.!~*\\\\()\\w;/?:@&=+$,%#]" + DWC + "?)+))",
+		"(?<link>[(']?(?<![a-zA-Z])(?<protocol>((jar:)?([a-zA-Z]++):)([/\\\\~]))(?<path>(" + URL_PATH_CHAR + DWC + "?)++))",
 		Pattern.UNICODE_CHARACTER_CLASS
     );
 
@@ -334,7 +341,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	/**
 	 * git --stat 截断路径的磁盘搜索 memo。
 	 * 闭合结果（含「证明没有」的空列表）与不完整退避（超时/触顶/walk 失败）都放入，
-	 * 空结果与不完整结果只短暂复用，避免外部新增文件被旧观测永久遮蔽。
+	 * 只短暂复用相同后缀的结果，避免外部新增同名文件被旧观测永久遮蔽。
 	 * 必须经世代门闩写入；不可搜索的 suffix 不写入。
 	 */
 	private final Map<String, DiskSearchResult> truncatedPathDiskCache;
@@ -344,21 +351,6 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 * 防止在飞 walk 在 clear 之后把旧观测写回。
 	 */
 	private final AtomicLong truncatedPathDiskCacheEpoch = new AtomicLong();
-
-	/**
-	 * 「目录名 → 该名字在项目树中的所有已知绝对路径」缓存，用于把 N 个不同截断路径 suffix
-	 * 的磁盘定位开销从 O(N×D) 降为 O(D + N×k)（k 为共享该目录名的候选目录数，通常很小）。
-	 * <p>
-	 * git pull/checkout 后一批新文件通常集中出现在少数几个已存在的目录下（如多个文件同属
-	 * {@code pages/xxx}），只有第一个 suffix 需要真正遍历整棵目录树；后续共享同一 firstDir
-	 * 的不同 suffix 直接对着已知目录列表做 O(k) 文件存在性检查，不再重复全树 walk。
-	 * <p>
-	 * 只有 {@link DiskSearchStatus#EXHAUSTED}（walk 未提前退出、已证明完整）的搜索才允许写入，
-	 * 与 {@link #truncatedPathDiskCache} 共享同一世代门闩（{@link #truncatedPathDiskCacheEpoch}），
-	 * 在 {@link #invalidateTruncatedPathDiskCacheLocked()} 中一并失效。
-	 * 容量与 memo 共用 {@link #TRUNCATED_PATH_DISK_CACHE_MAX_ENTRIES}；memo 触顶时一并清空本表。
-	 */
-	private final Map<String, List<String>> firstDirLocationsCache;
 
 	/**
 	 * 磁盘搜索突发预算窗口的起点（{@link System#nanoTime()} 基准）。
@@ -389,12 +381,16 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 
 	/**
 	 * content root 路径快照（标准化、无尾分隔符）。
-	 * 与 {@link #excludedRoots} 同一次重建刷新，供删除时判断「当初会不会被扫描」。
+	 * 与 {@link #srcRoots} 同一次重建刷新，供相对路径解析。
 	 */
 	private volatile List<String> contentRoots = Collections.emptyList();
 
 	/** 精确路径磁盘检查只使用本机 VFS 根，不能由目录是否存在推断文件系统来源。 */
 	private volatile List<String> localExactRoots = Collections.emptyList();
+
+	/** 截断路径只使用同一次成功重建的搜索根和排除根；首次发布前不允许扫盘。 */
+	private record DiskSearchScope(List<File> roots, List<String> excluded) {}
+	private volatile DiskSearchScope diskSearchScope = new DiskSearchScope(List.of(), List.of());
 
 	/**
 	 * 包根快照（不可变），由 {@link #collectPackageRoots()} 在读锁内惰性重算。
@@ -452,7 +448,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	/** 含该文件的目录视为包根：monorepo 包内运行的 tsc / eslint / vitest 输出包相对路径 */
 	private static final String PACKAGE_MANIFEST_NAME = "package.json";
 
-	/** 磁盘定位的命中上限；触达后视为不完整搜索，结果不得写入缓存、不得上链 */
+	/** 磁盘定位的命中上限；触达后只作短暂退避，不得上链 */
 	static final int DISK_SEARCH_MAX_HITS = 5;
 
 	/**
@@ -461,22 +457,17 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 * git pull/checkout 后可能一次出现多个不同的、尚未建索引的新文件，每个都需要独立走一次
 	 * 全树搜索；若逐个都跑满 {@link #DISK_SEARCH_TIMEOUT_MS}，总耗时会随文件数线性叠加
 	 * （N 个文件 ≈ N × 100ms）。这里限制滚动窗口内累计搜索耗时，超出后同窗口内的后续搜索
-	 * 直接按超时降级并 memo，不再发起新的 walk，从而把一批新文件带来的总卡顿时长封顶。
+	 * 直接按超时降级，不写缓存，窗口结束后可以重新搜索。
 	 */
 	private static final long DISK_SEARCH_BURST_BUDGET_MS = 300;
 
 	/** 突发预算的滚动窗口时长（毫秒）：窗口过期后预算重置，允许下一批搜索重新计时 */
 	private static final long DISK_SEARCH_BURST_WINDOW_MS = 1000;
 
-	/** 空结果与不完整结果的退避时间；到期后仍须获取原磁盘搜索预算。 */
+	/** 完整后缀的复用时间；到期后仍须获取原磁盘搜索预算。 */
 	static final long DISK_SEARCH_RETRY_INTERVAL_MS = 1000;
 
-	/**
-	 * 磁盘 memo 与 firstDir 位置表共用的容量上限。
-	 * <p>
-	 * 两表的 key 都来自控制台文本（后缀或其第一段目录名），条目数由外部输入决定而非项目规模，
-	 * 因此必须设上界，否则长时间高噪声日志会让它们持续增长。
-	 */
+	/** 后缀来自控制台文本，限制长时间高噪声日志下的缓存容量。 */
 	static final int TRUNCATED_PATH_DISK_CACHE_MAX_ENTRIES = 2048;
 
 	/**
@@ -533,8 +524,15 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	/** 当前重建的最新进度快照，供晚到的监听器立刻回放 */
 	private volatile ReloadProgress latestReloadProgress;
 
-	/** 是否有重建正在进行 */
-	private boolean reloadInProgress = false;
+	// 重建串行执行：Clear 取消当前轮；根变更则让当前轮退出，把请求移交给下一轮。
+	private enum ReloadState { IDLE, RUNNING, INVALIDATED, ROOTS_CHANGED }
+	private volatile ReloadState reloadState = ReloadState.IDLE;
+
+	// 同一批连续重建共用一次就绪结果。下一批或 Clear 会使已投递到 EDT 的旧结果过期。
+	private volatile long reloadRevision;
+
+	/** 仅保留失败摘要，避免长期持有异常栈。成功、Clear 或释放时清除。 */
+	private volatile String lastReloadFailure;
 
 	/** 是否有立即执行的重建请求 */
 	private boolean pendingImmediateReload = false;
@@ -550,8 +548,8 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	/** 最后一次重建索引的耗时（毫秒） */
 	private volatile long lastRebuildDuration = 0;
 
-	/** 忽略的文件数量（在重建过程中统计） */
-	private volatile int ignoredFilesCount = 0;
+	/** 与文件缓存共用读写锁。直接接管本轮扫描的集合，迟到的 VFS 事件按文件身份去重。 */
+	private Set<VirtualFile> ignoredFiles = new HashSet<>();
 
 	/**
 	 * 尚未被 FileIndex snapshot 观察到的 VFS 增量。
@@ -561,7 +559,10 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	private final Set<VirtualFile> unabsorbedAdds = new LinkedHashSet<>();
 	private final Set<VirtualFile> unabsorbedDeletes = new LinkedHashSet<>();
 
-	/** dispose 后禁止把在飞 reload 的 snapshot 写回已释放实例。 */
+	/** 清空、根变更和释放在写锁内推进；正常换表不能作废尚未执行的增量。 */
+	private volatile long vfsGeneration;
+
+	/** dispose 后禁止在飞重建和 VFS 增量写回已释放实例。 */
 	private volatile boolean filterDisposed;
 
 	/** 测试注入：即将 swap 前调用，生产为 null。不得在回调里等待本次 reload 完成。 */
@@ -604,7 +605,6 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		// 初始化文件基础名缓存为线程安全的 ConcurrentHashMap
 		this.fileBaseCache = new ConcurrentHashMap<>();
 		this.truncatedPathDiskCache = new ConcurrentHashMap<>();
-		this.firstDirLocationsCache = new ConcurrentHashMap<>();
 		// 创建项目文件迭代器，传入两个缓存 Map，用于遍历项目文件并填充缓存
 		this.indexIterator = new AwesomeProjectFilesIterator(fileCache, fileBaseCache);
 		// 获取项目根管理器实例，用于访问项目的根目录和文件索引
@@ -661,40 +661,29 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 				logger.error("Error while splitting line (length=" + line.length() + "): " + truncateLineForLog(line), e);
 				return null;
 			}
-			// 文件引用必须按完整保留文本定界，不能在分块处丢掉引号上下文。
+			int retained = chunks.size() == 1 ? chunks.getFirst().length() : line.length();
+			boolean truncated = retained < line.length();
+			// 文件名可以包含单引号，不能用 URL 的分隔规则截取文件。
 			if (config.searchFiles) {
-				String retained = config.LIMIT_LINE_LENGTH && !config.SPLIT_ON_LIMIT
-						? line.substring(0, Math.min(line.length(), config.LINE_MAX_LENGTH)) : line;
-				results.addAll(extractFileLinksFromLine(retained, startPoint));
+				int end = retained;
+				if (truncated) {
+					while (end > 0 && !isChunkBoundary(line, end)) end--;
+				}
+				results.addAll(extractFileLinksFromLine(line.substring(0, end), startPoint));
 			}
-			
-			// 初始化偏移量，用于跟踪当前处理的块在原始行中的位置
-			int offset = 0;
-
-			// 遍历所有分割后的块
-			for (int i = 0; i < chunks.size(); i++) {
-				final String chunk = chunks.get(i);
-				
-				// 如果启用了URL搜索，提取URL并生成超链接（跳过与已识别文件超链接区间重叠的重复项）
-				if (config.searchUrls) {
+			// 关闭 URL 跳转也不能把查询串中的文件名当成本地引用。
+			if (config.searchUrls || (!results.isEmpty() && line.indexOf(':', 0, retained) >= 0)) {
+				boolean cutUrl = truncated && URL_CONTINUATION.matcher(line).region(retained, line.length()).lookingAt();
+				int offset = startPoint;
+				for (String chunk : chunks) {
 					try {
-						for (ResultItem urlItem : extractUrlLinksFromLine(chunk, startPoint + offset)) {
-							if (!hasOverlappingRangeItem(results, urlItem)) {
-								results.add(urlItem);
-							}
-						}
+						appendUrlLinks(chunk, offset, cutUrl, results);
 					} catch (Exception e) {
 						ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
-						logger.error(String.format(
-							"Error while processing URL links in chunk %d/%d (offset=%d, chunkLength=%d): %s",
-							i + 1, chunks.size(), offset, chunk.length(), truncateLineForLog(chunk)
-						), e);
-						// 继续处理其他块，不中断整个过滤流程
+						logger.error("Error processing URL links at " + offset + ": " + truncateLineForLog(chunk), e);
 					}
+					offset += chunk.length();
 				}
-				
-				// 更新偏移量，移动到下一个块
-				offset += chunk.length();
 			}
 
 			// 返回包含所有匹配结果的 Result 对象
@@ -788,23 +777,35 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		return s.replace(DWC, "");
 	}
 
-	/**
-	 * 预处理输入行，根据配置决定是否移除ANSI转义序列
-	 * ANSI 转义序列用于在终端中显示颜色和样式，但会干扰路径识别
-	 * 当 preserveAnsiColors 配置为 false 时，会移除这些序列以便更准确地识别路径
-	 *
-	 * @param line 原始输入行，可能包含 ANSI 转义序列
-	 * @return 处理后的行，根据配置可能已移除 ANSI 转义序列
-	 */
-	// 定义私有方法，预处理输入行，根据配置决定是否移除 ANSI 转义序列
-	private String preprocessLine(@NotNull final String line) {
-		// 如果配置为不保留 ANSI 颜色
-		if (!config.preserveAnsiColors) {
-			// 移除ANSI转义序列 - 使用正则表达式匹配并替换为空字符串
-			return ANSI_ESCAPE_PATTERN.matcher(line).replaceAll("");
+	/** 按匹配首、末字符还原半开区间，排除两侧颜色码，保留内部颜色码所占的位置。 */
+	private record MatchLine(String text, int[] offsets) {
+		int start(int index) {
+			return offsets == null ? index : offsets[index];
 		}
-		// 如果配置为保留 ANSI 颜色，直接返回原始行
-		return line;
+
+		int end(int exclusive) {
+			return offsets == null ? exclusive : offsets[exclusive - 1] + 1;
+		}
+	}
+
+	private MatchLine preprocessLine(String line) {
+		if (config.preserveAnsiColors || line.indexOf('\u001b') < 0) return new MatchLine(line, null);
+		Matcher ansi = ANSI_ESCAPE_PATTERN.matcher(line);
+		if (!ansi.find()) return new MatchLine(line, null);
+
+		StringBuilder text = new StringBuilder(line.length());
+		int[] offsets = new int[line.length()];
+		int nextEscape = ansi.start();
+		for (int i = 0; i < line.length();) {
+			if (i == nextEscape) {
+				i = ansi.end();
+				nextEscape = ansi.find() ? ansi.start() : -1;
+			} else {
+				offsets[text.length()] = i;
+				text.append(line.charAt(i++));
+			}
+		}
+		return new MatchLine(text.toString(), offsets);
 	}
 
 	/**
@@ -815,37 +816,40 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 * @param line 要分割的行
 	 * @return 分割后的行列表，如果行长度在限制内则返回包含原行的单元素列表
 	 */
-	// 定义公共方法，根据配置的最大行长度分割行
 	public List<String> splitLine(final String line) {
-		// 创建块列表，用于存储分割后的行
-		final List<String> chunks = new ArrayList<>();
-		// 获取行的长度
-		final int length = line.length();
-		// 如果未启用行长度限制或行长度在限制内
-		if (!config.LIMIT_LINE_LENGTH || config.LINE_MAX_LENGTH >= length) {
-			// 直接添加整行
-			chunks.add(line);
-			return chunks;
+		// 同一行只读一次步长，避免配置变化导致分块遗漏或重复。
+		int limit = config.effectiveLineMaxLength();
+		if (!config.LIMIT_LINE_LENGTH || line.length() <= limit) {
+			return List.of(line);
 		}
-		// 如果配置为不分割，只截断
 		if (!config.SPLIT_ON_LIMIT) {
-			// 只保留前面的部分，截断超出的部分
-			chunks.add(line.substring(0, config.LINE_MAX_LENGTH));
-			return chunks;
+			// 文件和 URL 的边界不同，各自判断最后的候选是否完整。
+			if (!config.preserveAnsiColors) {
+				// 截断在颜色码内部时，残缺的 ESC 序列不能充当 URL 的结束符。
+				int escape = line.lastIndexOf('\u001b', limit - 1);
+				if (escape >= 0) {
+					Matcher ansi = ANSI_ESCAPE_PATTERN.matcher(line).region(escape, limit);
+					if (!ansi.lookingAt() && ansi.hitEnd()) limit = escape;
+				}
+			}
+			return List.of(line.substring(0, limit));
 		}
-		// 初始化偏移量
-		int offset = 0;
-		// 循环分割行
-		do {
-			// 提取一个块，长度为 LINE_MAX_LENGTH 或剩余长度
-			final String chunk = line.substring(offset, Math.min(length, offset + config.LINE_MAX_LENGTH));
-			// 添加到块列表
-			chunks.add(chunk);
-			// 移动偏移量
-			offset += config.LINE_MAX_LENGTH;
-		} while (offset < length - 1); // 继续直到处理完所有字符
-		// 返回分割后的块列表
+		List<String> chunks = new ArrayList<>();
+		for (int offset = 0; offset < line.length();) {
+			int end = offset + Math.min(limit, line.length() - offset);
+			// 分块时向后延伸到真实分隔处，避免截断协议、路径或查询参数。
+			while (end < line.length() && !isChunkBoundary(line, end)) end++;
+			chunks.add(line.substring(offset, end));
+			offset = end;
+		}
 		return chunks;
+	}
+
+	private static boolean isChunkBoundary(String line, int offset) {
+		// 双引号也能结束 URL，紧凑 JSON 不一定有空白。
+		char before = line.charAt(offset - 1);
+		char after = line.charAt(offset);
+		return before == '"' || after == '"' || Character.isWhitespace(before) || Character.isWhitespace(after);
 	}
 
 	/**
@@ -901,56 +905,70 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 * @return URL链接结果项列表，每个结果项包含超链接信息和位置
 	 */
 	public List<ResultItem> extractUrlLinksFromLine(final String line, final int startPoint) {
-		final List<ResultItem> results = new ArrayList<>();
-		final List<URLLinkMatch> matches = detectURLs(line);
+		List<ResultItem> results = new ArrayList<>();
+		if (config.searchUrls) appendUrlLinks(line, startPoint, false, results);
+		return results;
+	}
 
-		for (final URLLinkMatch match : matches) {
-			String url = match.match;
-			if (shouldIgnore(url)) {
-				continue;
+	private void appendUrlLinks(String line, int startPoint, boolean cutUrl, List<ResultItem> results) {
+		for (URLLinkMatch match : scanUrls(line, cutUrl)) {
+			String normalizedUrl = normalizeUrlProtocol(match.match);
+			if (normalizedUrl == null) continue;
+
+			int start = startPoint + match.start;
+			int end = startPoint + match.end;
+			if (StringUtil.startsWithIgnoreCase(normalizedUrl, "file:") || StringUtil.startsWithIgnoreCase(normalizedUrl, "jar:file:")) {
+				// 文件通道已解析行列号时保留原跳转。
+				if (results.stream().anyMatch(item -> overlaps(item, start, end))) continue;
+			} else if (!results.isEmpty()) {
+				// 网络地址内部的文件名不是独立引用，即使地址被忽略也不能回退到本地文件。
+				results.removeIf(item -> overlaps(item, start, end));
 			}
-
-			// 标准化协议处理
-			String normalizedUrl = normalizeUrlProtocol(url);
-			if (normalizedUrl == null) {
-				continue; // 不支持的协议
-			}
-
+			if (!config.searchUrls || shouldIgnoreUrl(match.match)) continue;
 			final String file = getFileFromUrl(normalizedUrl);
-
-            if (null != file && !FileUtils.quickExists(file)) {
-                continue;
-            }
 			if (null != file) {
+				if (!FileUtils.quickExists(file)) continue;
 				Matcher anchorMatcher = FILE_URL_LINE_ANCHOR_PATTERN.matcher(normalizedUrl);
 				if (anchorMatcher.find()) {
 					int row = IntegerUtil.parseInt(anchorMatcher.group("row")).orElse(0);
 					int col = IntegerUtil.parseInt(anchorMatcher.group("col")).orElse(0);
-					addHyperlinkToResults(
-							results,
-							startPoint + match.start,
-							startPoint + match.end,
-							HyperlinkUtils.buildFileHyperlinkInfo(project, file, row, col)
-					);
+					addHyperlinkToResults(results, start, end, HyperlinkUtils.buildFileHyperlinkInfo(project, file, row, col));
 					continue;
 				}
 			}
-		    addHyperlinkToResults(results, startPoint + match.start, startPoint + match.end, new OpenUrlHyperlinkInfo(normalizedUrl));
-	    }
-	    return results;
+			addHyperlinkToResults(results, start, end, new OpenUrlHyperlinkInfo(normalizedUrl));
+		}
 	}
 
-	/**
-	 * 检查结果列表中是否已有与候选项高亮区间重叠的条目，用于避免文件通道与 URL 通道对同一文本重复成链
-	 */
-	private static boolean hasOverlappingRangeItem(@NotNull List<ResultItem> existing, @NotNull ResultItem candidate) {
-		for (ResultItem item : existing) {
-			if (item.getHighlightStartOffset() < candidate.getHighlightEndOffset()
-					&& candidate.getHighlightStartOffset() < item.getHighlightEndOffset()) {
-				return true;
+	private static boolean overlaps(ResultItem item, int start, int end) {
+		return item.getHighlightStartOffset() < end && start < item.getHighlightEndOffset();
+	}
+
+	private static final class IgnoreBudgetExceeded extends RuntimeException {}
+
+	/** 跨块长地址不能截短再校验。限制自定义正则的工作量，超出时只放弃这一条。 */
+	private boolean shouldIgnoreUrl(String url) {
+		Matcher matcher = ignoreMatcher.get();
+		if (!config.useIgnorePattern || matcher == null) return false;
+		if (url.length() <= AwesomeConsoleDefaults.DEFAULT_LINE_MAX_LENGTH) return matcher.reset(url).find();
+		// 平台约每 1024 次字符访问检查一次。给线性匹配留足余量，避免 find 从每个位置反复扫到末尾。
+		CharSequence bounded = new StringUtil.BombedCharSequence(url) {
+			private int remaining = Math.max(1024, url.length() / 32);
+
+			@Override
+			protected void checkCanceled() {
+				ProgressManager.checkCanceled();
+				if (--remaining < 0) throw new IgnoreBudgetExceeded();
 			}
+		};
+		try {
+			return matcher.reset(bounded).find();
+		} catch (IgnoreBudgetExceeded e) {
+			ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
+			return true;
+		} finally {
+			matcher.reset("");
 		}
-		return false;
 	}
 
 	/**
@@ -1075,6 +1093,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 * @return 文件路径结果项列表，每个结果项包含超链接信息、位置和样式
 	 */
 	public List<ResultItem> extractFileLinksFromLine(final String line, final int startPoint) {
+		long generation = vfsGeneration;
 		final List<ResultItem> results = new ArrayList<>();
 		final List<FileLinkMatch> matches = detectPaths(line);
 
@@ -1100,7 +1119,8 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 			}
 		}
 
-		return results;
+		// 候选裁决和磁盘搜索都在锁外完成，失效前取到的路径不能跨代成链。
+		return generation == vfsGeneration ? results : List.of();
 	}
 
 	/**
@@ -1337,11 +1357,19 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 
 	/** 根相对的磁盘候选不能通过目录 symlink 指向根外。 */
 	private boolean staysInsideRoot(File file, String root) {
+		return staysInsideRoot(file, root, excludedRoots);
+	}
+
+	private boolean staysInsideRoot(File file, String root, List<String> excluded) {
 		try {
 			String canonicalRoot = normalizePathSeparators(new File(root).getCanonicalPath());
 			File canonicalFile = file.getCanonicalFile();
-			return normalizePathSeparators(canonicalFile.getPath()).startsWith(rootPrefix(canonicalRoot))
-					&& !isExcludedByProjectIndex(canonicalFile);
+			String canonicalPath = normalizePathSeparators(canonicalFile.getPath());
+			String prefix = rootPrefix(canonicalRoot);
+			if (!canonicalPath.startsWith(prefix) || isPathUnderRoots(canonicalPath, excluded)) return false;
+			// 如 /tmp 与 /private/tmp 指向同一位置，排除根仍可能按原始项目路径记录。
+			return canonicalRoot.equals(root)
+					|| !isPathUnderRoots(rootPrefix(root) + canonicalPath.substring(prefix.length()), excluded);
 		} catch (IOException e) {
 			ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
 			return false;
@@ -1706,8 +1734,8 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 			return DiskSearchResult.of(Collections.emptyList(), DiskSearchStatus.UNSCANNABLE);
 		}
 		DiskSearchResult cached = truncatedPathDiskCache.get(suffix);
-		if (cached != null && (cached.canLink() || System.nanoTime() - cached.searchedAtNanos()
-				< TimeUnit.MILLISECONDS.toNanos(DISK_SEARCH_RETRY_INTERVAL_MS))) {
+		if (cached != null && System.nanoTime() - cached.searchedAtNanos()
+				< TimeUnit.MILLISECONDS.toNanos(DISK_SEARCH_RETRY_INTERVAL_MS)) {
 			return cached;
 		}
 		// 不要用 computeIfAbsent：搜索含磁盘 IO，持桶锁会堵住同一 suffix 的并发查找（issue #16）
@@ -1719,9 +1747,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		long searchStartNanos = System.nanoTime();
 		DiskSearchResult result;
 		try {
-			// 到期重试必须重新枚举目录；旧 firstDir 可能漏掉外部新建的同名目录。
-			// 保留过期条目直到新结果覆盖，预算拒绝不续期，也不删除并发线程的新结果。
-			result = searchProjectDiskForSuffix(suffix, cached != null);
+			result = searchProjectDiskForSuffix(suffix);
 		} finally {
 			// 必须在 finally 冲正：ProgressManager.checkCanceled() 抛出取消异常时
 			// 若不归还预扣名额，突发预算会被永久占满，此后所有磁盘兜底一律降级
@@ -1805,7 +1831,6 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	private void invalidateTruncatedPathDiskCacheLocked() {
 		truncatedPathDiskCacheEpoch.incrementAndGet();
 		truncatedPathDiskCache.clear();
-		firstDirLocationsCache.clear();
 	}
 
 	/**
@@ -1813,10 +1838,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 * <p>
 	 * memo 的 key 是路径后缀，一个文件 {@code /a/b/c/d.ts} 只可能影响它自身的段后缀
 	 * （{@code d.ts}、{@code c/d.ts}、{@code b/c/d.ts}、{@code a/b/c/d.ts}），
-	 * 数量等于路径段数，因此可以直接按 key 删除，无需遍历整表、也无需推进世代。
-	 * <p>
-	 * 目录的增删会改变"名为 X 的目录都在哪里"这一结论，因此需要同时失效
-	 * {@link #firstDirLocationsCache} 中以该路径任一段为名的条目。
+	 * 数量等于路径段数，因此可以直接按 key 删除，无需遍历整表。
 	 * <p>
 	 * 仍然推进世代：世代只用于丢弃"跨越本次失效点的在飞写入"，不清空已有条目。
 	 * 若不推进，一个正在进行的 walk 可能在文件刚被创建后，把它错过的旧结论写回 memo。
@@ -1830,22 +1852,11 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 				continue;
 			}
 			String path = normalizePathSeparators(file.getPath());
-			boolean topologyChanged = file.isDirectory();
-			int cut = path.length();
-			while (cut > 0) {
-				int slash = path.lastIndexOf('/', cut - 1);
-				String segment = path.substring(slash + 1, cut);
-				if (!segment.isEmpty()) {
-					// 该文件的每个段后缀都是一个可能的 memo key
-					truncatedPathDiskCache.remove(path.substring(slash + 1));
-					if (topologyChanged) {
-						firstDirLocationsCache.remove(segment);
-					}
-				}
-				if (slash <= 0) {
-					break;
-				}
-				cut = slash;
+			for (int start = 0; start < path.length(); ) {
+				truncatedPathDiskCache.remove(path.substring(start));
+				int slash = path.indexOf('/', start);
+				if (slash < 0) break;
+				start = slash + 1;
 			}
 		}
 	}
@@ -1855,92 +1866,62 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 			@NotNull DiskSearchResult result,
 			long observedEpoch
 	) {
-		if (truncatedPathDiskCacheEpoch.get() != observedEpoch) {
-			return;
-		}
-		// memo 的 key 来自控制台文本，长时间高噪声输出会让它无界增长。
-		// 触达上限时整体丢弃而不是逐条淘汰：这里没有访问顺序信息，
-		// 做 LRU 需要额外同步开销，而重建成本已由突发预算封顶。
-		if (truncatedPathDiskCache.size() >= TRUNCATED_PATH_DISK_CACHE_MAX_ENTRIES) {
-			truncatedPathDiskCache.clear();
-			firstDirLocationsCache.clear();
-		}
-		truncatedPathDiskCache.put(suffix, result);
-		if (truncatedPathDiskCacheEpoch.get() != observedEpoch) {
-			truncatedPathDiskCache.remove(suffix, result);
+		// 只保护校验和写回，不锁磁盘搜索。事后再删会让新一代查找短暂读到旧根命中。
+		cacheReadLock.lock();
+		try {
+			if (truncatedPathDiskCacheEpoch.get() != observedEpoch) return;
+			// 控制台文本产生的后缀数量无界，触达上限时整体丢弃，重建成本由突发预算封顶。
+			if (truncatedPathDiskCache.size() >= TRUNCATED_PATH_DISK_CACHE_MAX_ENTRIES) {
+				truncatedPathDiskCache.clear();
+			}
+			truncatedPathDiskCache.put(suffix, result);
+		} finally {
+			cacheReadLock.unlock();
 		}
 	}
 
 	/**
-	 * 按截断路径后缀定位磁盘文件。
-	 * <p>
-	 * 不按文件名扫整棵树：先尝试 content root 直接拼接作为加速；若 firstDir 此前已被
-	 * 某次闭合 walk 完整枚举过（见 {@link #firstDirLocationsCache}），直接对已知目录列表
-	 * 做 O(k) 文件存在性检查，跳过全树遍历——这把「N 个不同 suffix 各自一次全树 walk」的
-	 * O(N×D) 降为「同一 firstDir 只需一次 walk，之后 O(k)」的 O(D + N×k)，k 为共享该
-	 * 目录名的候选数（通常很小），从架构上解决多个新文件叠加线性卡顿的问题。
-	 * <p>
-	 * 无缓存命中时才遍历目录，用后缀第一段目录名定位，然后对剩余相对路径做 {@code isFile()}。
-	 * 直接拼接命中不是闭合全集，必须继续 walk 才能标 {@code complete}；只有真正走完整棵树
-	 * （未提前退出）的搜索才允许把「firstDir → 所有已知位置」写回缓存供后续 suffix 复用。
+	 * 不同后缀不能复用上次枚举的目录列表：外部新增的同名目录可能尚未进入 VFS。
+	 * 即使拼根直接命中，也必须在预算内查完其它位置才能判定是否唯一。
 	 */
 	@NotNull
 	DiskSearchResult searchProjectDiskForSuffix(@NotNull String suffix) {
-		return searchProjectDiskForSuffix(suffix, false);
-	}
-
-	@NotNull
-	private DiskSearchResult searchProjectDiskForSuffix(@NotNull String suffix, boolean refreshDirectories) {
-		List<File> searchRoots = collectDiskSearchRoots();
-		if (searchRoots.isEmpty()) {
+		DiskSearchScope scope = diskSearchScope;
+		int slash = suffix.indexOf('/');
+		if (scope.roots().isEmpty() || slash <= 0 || slash == suffix.length() - 1
+				|| DISK_SEARCH_SKIP_DIRS.contains(suffix.substring(0, slash))
+				|| suffix.startsWith("../") || suffix.contains("/../")) {
 			return DiskSearchResult.of(Collections.emptyList(), DiskSearchStatus.UNSCANNABLE);
 		}
 
-		List<String> found = new ArrayList<>(findDirectSuffixHits(searchRoots, suffix));
-		int slash = suffix.indexOf('/');
-		if (slash <= 0 || slash == suffix.length() - 1) {
-			return DiskSearchResult.of(trimDiskHits(found), DiskSearchStatus.UNSCANNABLE);
-		}
-		if (found.size() >= DISK_SEARCH_MAX_HITS) {
-			return DiskSearchResult.of(trimDiskHits(found), DiskSearchStatus.CAPPED);
-		}
-
-		String firstDir = suffix.substring(0, slash);
-		if (DISK_SEARCH_SKIP_DIRS.contains(firstDir)) {
-			return DiskSearchResult.of(trimDiskHits(found), DiskSearchStatus.UNSCANNABLE);
-		}
-		String remaining = suffix.substring(slash + 1);
-
-		List<String> knownDirs = refreshDirectories ? null : firstDirLocationsCache.get(firstDir);
-		if (knownDirs != null) {
-			collectFileHitsUnderKnownDirectories(knownDirs, remaining, found, DISK_SEARCH_MAX_HITS);
-			List<String> hits = trimDiskHits(found);
-			if (hits.size() >= DISK_SEARCH_MAX_HITS) {
-				return DiskSearchResult.of(hits, DiskSearchStatus.CAPPED);
-			}
-			if (!hits.isEmpty()) {
-				return DiskSearchResult.of(hits, DiskSearchStatus.EXHAUSTED);
-			}
-			// 已知目录上 0 命中不能当「已证明没有」：枚举可能因目录 create 从未进入失效路径而过期
-		}
-
-		long epoch = truncatedPathDiskCacheEpoch.get();
 		long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DISK_SEARCH_TIMEOUT_MS);
+		String firstDir = suffix.substring(0, slash);
+		String remaining = suffix.substring(slash + 1);
+		List<String> found = new ArrayList<>();
+		for (File root : scope.roots()) {
+			ProgressManager.checkCanceled();
+			if (System.nanoTime() > deadline) return DiskSearchResult.of(found, DiskSearchStatus.TIMED_OUT);
+			// 显式配置的根本身可以是目录链接；遍历时仍跳过子目录链接，并校验目标真实路径。
+			if (!root.isDirectory()) {
+				return DiskSearchResult.of(found, DiskSearchStatus.WALK_FAILED);
+			}
+			addDiskSearchHit(new File(root, suffix), scope, found);
+			if (found.size() >= DISK_SEARCH_MAX_HITS) return DiskSearchResult.of(found, DiskSearchStatus.CAPPED);
+		}
+
 		Set<Object> visited = new HashSet<>();
 		boolean[] walkFailed = {false};
-		List<String> discoveredDirsNamedFirstDir = new ArrayList<>();
-		for (File root : searchRoots) {
+		for (File root : scope.roots()) {
 			if (found.size() >= DISK_SEARCH_MAX_HITS || System.nanoTime() > deadline) {
 				break;
 			}
 			locateByFirstDirectory(
 					root, firstDir, remaining, found, DISK_SEARCH_MAX_HITS, deadline,
-					visited, walkFailed, discoveredDirsNamedFirstDir, true
+					visited, walkFailed, scope
 			);
 		}
-		List<String> hits = trimDiskHits(found);
 		DiskSearchStatus status;
-		if (hits.size() >= DISK_SEARCH_MAX_HITS) {
+		if (found.size() >= DISK_SEARCH_MAX_HITS) {
 			status = DiskSearchStatus.CAPPED;
 		} else if (System.nanoTime() > deadline) {
 			status = DiskSearchStatus.TIMED_OUT;
@@ -1949,12 +1930,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		} else {
 			status = DiskSearchStatus.EXHAUSTED;
 		}
-		if (status == DiskSearchStatus.EXHAUSTED) {
-			// 只有真正走完整棵树（未因命中上限/超时/失败提前退出）才能证明「已知道 firstDir
-			// 在项目里的全部位置」，这份枚举结果才可信、可被后续共享同一 firstDir 的 suffix 复用
-			putFirstDirLocationsCacheIfCurrent(firstDir, discoveredDirsNamedFirstDir, epoch);
-		}
-		return DiskSearchResult.of(hits, status);
+		return DiskSearchResult.of(found, status);
 	}
 
 	/**
@@ -2056,125 +2032,41 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		return core.indexOf('.') >= 0;
 	}
 
-	@NotNull
-	private static List<String> trimDiskHits(@NotNull List<String> found) {
-		if (found.size() <= DISK_SEARCH_MAX_HITS) {
-			return found;
-		}
-		return found.subList(0, DISK_SEARCH_MAX_HITS);
-	}
-
-	/**
-	 * 在已知目录列表下检查 remaining 相对路径是否为真实文件，用于复用
-	 * {@link #firstDirLocationsCache} 命中时的快速 O(k) 校验，不做任何目录树遍历。
-	 */
-	private void collectFileHitsUnderKnownDirectories(
-			@NotNull List<String> knownDirs,
-			@NotNull String remaining,
-			@NotNull List<String> found,
-			int limit
-	) {
-		for (String dirPath : knownDirs) {
-			if (found.size() >= limit) {
+	/** 拼接后缀会跨过逐层剪枝，直接命中和遍历都必须复核最终目标。 */
+	private void addDiskSearchHit(File candidate, DiskSearchScope scope, List<String> found) {
+		String absolute = candidate.getAbsolutePath();
+		String path = normalizePathSeparators(absolute);
+		if (found.contains(absolute) || isPathUnderRoots(path, scope.excluded()) || !candidate.isFile()) return;
+		for (File root : scope.roots()) {
+			String rootPath = normalizePathSeparators(root.getAbsolutePath());
+			if (path.startsWith(rootPrefix(rootPath)) && staysInsideRoot(candidate, rootPath, scope.excluded())) {
+				found.add(absolute);
 				return;
 			}
-			File candidate = new File(dirPath, remaining);
-			if (candidate.isFile()) {
-				String absolute = candidate.getAbsolutePath();
-				if (!found.contains(absolute)) {
-					found.add(absolute);
-				}
-			}
 		}
 	}
 
-	/**
-	 * 世代门闩写入 firstDir 的完整位置枚举，语义与 {@link #putTruncatedPathDiskCacheIfCurrent}
-	 * 一致：世代已变（缓存已被失效）则放弃写入，避免过期观测被写回。
-	 */
-	private void putFirstDirLocationsCacheIfCurrent(
-			@NotNull String firstDir,
-			@NotNull List<String> dirPaths,
-			long observedEpoch
-	) {
-		if (truncatedPathDiskCacheEpoch.get() != observedEpoch) {
-			return;
-		}
-		// firstDir 的 key 同样来自控制台文本的第一段，须与 memo 同一上界。
-		if (firstDirLocationsCache.size() >= TRUNCATED_PATH_DISK_CACHE_MAX_ENTRIES) {
-			firstDirLocationsCache.clear();
-		}
-		List<String> snapshot = List.copyOf(dirPaths);
-		firstDirLocationsCache.put(firstDir, snapshot);
-		if (truncatedPathDiskCacheEpoch.get() != observedEpoch) {
-			firstDirLocationsCache.remove(firstDir, snapshot);
-		}
-	}
-
-	/**
-	 * 收集项目根与 content root，作为磁盘定位的起点
-	 */
 	@NotNull
 	List<File> collectDiskSearchRoots() {
-		List<File> roots = new ArrayList<>();
-		Set<String> seen = new HashSet<>();
+		return diskSearchScope.roots();
+	}
+
+	/** 只在重建时收集本机根。枚举异常由重建入口处理，不能退化为只搜索项目根。 */
+	private List<File> collectDiskSearchRoots(VirtualFile[] content) {
+		Set<File> roots = new LinkedHashSet<>();
 		String basePath = project.getBasePath();
 		if (basePath != null && !basePath.isEmpty()) {
-			addDiskSearchRoot(roots, seen, new File(basePath));
+			roots.add(new File(basePath).getAbsoluteFile());
 		}
-		try {
-			for (VirtualFile contentRoot : projectRootManager.getContentRoots()) {
-				addDiskSearchRoot(roots, seen, new File(contentRoot.getPath()));
-			}
-		} catch (Exception e) {
-			ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
-			logger.warn(String.format("project[%s]: failed to collect content roots for truncated path search",
-					project.getName()), e);
+		for (VirtualFile root : content) {
+			if (isDiskBackedFile(root)) roots.add(new File(root.getPath()).getAbsoluteFile());
 		}
-		return roots;
-	}
-
-	private void addDiskSearchRoot(@NotNull List<File> roots, @NotNull Set<String> seen, @NotNull File root) {
-		if (!root.isDirectory()) {
-			return;
-		}
-		String key = normalizePathSeparators(root.getAbsolutePath());
-		if (seen.add(key)) {
-			roots.add(root);
-		}
-	}
-
-	/**
-	 * 后缀相对于搜索根直接存在时的快速命中（加速，不是闭合全集）
-	 */
-	@NotNull
-	private List<String> findDirectSuffixHits(@NotNull List<File> searchRoots, @NotNull String suffix) {
-		List<String> hits = new ArrayList<>();
-		try {
-			for (File root : searchRoots) {
-				File candidate = new File(root, suffix);
-				if (candidate.isFile()) {
-					String absolute = candidate.getAbsolutePath();
-					if (!hits.contains(absolute)) {
-						hits.add(absolute);
-					}
-				}
-			}
-		} catch (Exception e) {
-			ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
-			logger.warn(String.format("project[%s]: direct disk lookup failed for truncated path suffix '%s'",
-					project.getName(), suffix), e);
-		}
-		return hits;
+		return List.copyOf(roots);
 	}
 
 	/**
 	 * 只遍历目录：找到名为 firstDir 的目录后，检查 remaining 是否为其中的真实文件。
 	 * 不递归进入文件，从而避免按文件名扫整棵树。
-	 * <p>
-	 * 无论该目录下是否命中 remaining，只要目录名等于 firstDir 就会被记入
-	 * {@code discoveredDirsNamedFirstDir}，供 walk 完整结束（{@code EXHAUSTED}）后缓存到
-	 * {@link #firstDirLocationsCache}，供后续共享同一 firstDir 的不同 suffix 复用。
 	 */
 	private void locateByFirstDirectory(
 			@NotNull File dir,
@@ -2185,8 +2077,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 			long deadline,
 			@NotNull Set<Object> visited,
 			@NotNull boolean[] walkFailed,
-			@NotNull List<String> discoveredDirsNamedFirstDir,
-			boolean listingFailureIsFatal
+			@NotNull DiskSearchScope scope
 	) {
 		if (found.size() >= limit || System.nanoTime() > deadline) {
 			return;
@@ -2199,34 +2090,28 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		try {
 			visitKey = directoryVisitKey(dir);
 		} catch (Exception e) {
+			ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
 			walkFailed[0] = true;
 			return;
 		}
 		if (!visited.add(visitKey)) {
 			return;
 		}
-		if (shouldSkipDiskSearchDirectory(dir)) {
+		if (DISK_SEARCH_SKIP_DIRS.contains(dir.getName())
+				|| isPathUnderRoots(normalizePathSeparators(dir.getAbsolutePath()), scope.excluded())) {
 			return;
 		}
 
 		if (firstDir.equals(dir.getName())) {
-			discoveredDirsNamedFirstDir.add(dir.getAbsolutePath());
-			File candidate = new File(dir, remaining);
-			if (candidate.isFile()) {
-				String absolute = candidate.getAbsolutePath();
-				if (!found.contains(absolute)) {
-					found.add(absolute);
-				}
-				if (found.size() >= limit) {
-					return;
-				}
-			}
+			addDiskSearchHit(new File(dir, remaining), scope, found);
+			if (found.size() >= limit) return;
 		}
 
 		File[] children = listDirectoryChildren(dir);
 		if (children == null) {
-			// 搜索根本身列不出才算整次失败；子树权限/竞态只跳过该枝，已找到的命中仍可闭合。
-			if (listingFailureIsFatal) {
+			// 失败的子树不能标记为已遍历，它还可能以另一条路径作为显式根出现。
+			visited.remove(visitKey);
+			if (scope.roots().contains(dir)) {
 				walkFailed[0] = true;
 			}
 			return;
@@ -2248,7 +2133,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 			}
 			locateByFirstDirectory(
 					child, firstDir, remaining, found, limit, deadline,
-					visited, walkFailed, discoveredDirsNamedFirstDir, false
+					visited, walkFailed, scope
 			);
 		}
 	}
@@ -2262,27 +2147,9 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	}
 
 	/**
-	 * 判断磁盘遍历是否应跳过该目录。
-	 * <p>
-	 * 除硬编码的构建/依赖目录名之外，还必须尊重 IDE 自己的 excluded roots：
-	 * 用户把 {@code DerivedData}、{@code .m2}、{@code .turbo}、{@code logs} 等大目录
-	 * 标记为 excluded 后，插件仍去遍历它们不仅浪费预算，也违背用户的显式配置。
-	 *
-	 * @param dir 待判断目录
-	 * @return 应跳过时返回 true
-	 */
-	private boolean shouldSkipDiskSearchDirectory(@NotNull File dir) {
-		if (DISK_SEARCH_SKIP_DIRS.contains(dir.getName())) {
-			return true;
-		}
-		return isExcludedByProjectIndex(dir);
-	}
-
-	/**
 	 * 查询目录是否位于用户标记的 exclude root 之内。
 	 * <p>
-	 * 只做字符串前缀比较，不触碰 VFS，也不要求 read action ——
-	 * 这条代码在渲染路径的目录遍历里对每个目录都会执行。
+	 * 只做字符串前缀比较，不触碰 VFS，也不要求 read action。
 	 *
 	 * @param dir 待判断目录
 	 * @return 位于 exclude root 内时返回 true
@@ -2733,12 +2600,13 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 */
 	public CompletableFuture<Void> scheduleReloadAsync(String reason, @Nullable Consumer<Integer> progressCallback, boolean immediate) {
 		CompletableFuture<Void> future = new CompletableFuture<>();
-		if (project.isDisposed()) {
-			future.completeExceptionally(new CancellationException("Project disposed"));
-			return future;
-		}
-
 		synchronized (reloadLock) {
+			if (filterDisposed || project.isDisposed()) {
+				return CompletableFuture.failedFuture(new CancellationException("Filter or project disposed"));
+			}
+			if (reloadState != ReloadState.RUNNING && pendingReloadReasons.isEmpty()) {
+				reloadRevision++;
+			}
 			pendingReloadReasons.add(reason);
 			if (progressCallback != null) {
 				pendingProgressCallbacks.add(progressCallback);
@@ -2747,7 +2615,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 			if (immediate) {
 				pendingImmediateReload = true;
 			}
-			if (!reloadInProgress) {
+			if (reloadState == ReloadState.IDLE) {
 				scheduleReloadLocked();
 			}
 		}
@@ -2760,42 +2628,40 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		reloadAlarm.addRequest(this::runScheduledReload, delayMs);
 	}
 
+	private List<CompletableFuture<Void>> drainPendingReloadsLocked() {
+		List<CompletableFuture<Void>> futures = new ArrayList<>(pendingReloadFutures);
+		pendingReloadFutures.clear();
+		pendingProgressCallbacks.clear();
+		pendingReloadReasons.clear();
+		pendingImmediateReload = false;
+		return futures;
+	}
+
 	private void runScheduledReload() {
-		List<Consumer<Integer>> callbacks = Collections.emptyList();
-		List<CompletableFuture<Void>> futures = Collections.emptyList();
-		List<CompletableFuture<Void>> disposeFutures = Collections.emptyList();
+		List<Consumer<Integer>> callbacks;
+		List<CompletableFuture<Void>> futures;
 		List<CompletableFuture<Void>> disposeWaiters = Collections.emptyList();
-		String reason = "unspecified";
-		boolean disposed = false;
+		String reason;
+		boolean disposed;
 
 		synchronized (reloadLock) {
-			if (reloadInProgress || pendingReloadReasons.isEmpty()) {
+			if (reloadState != ReloadState.IDLE || pendingReloadReasons.isEmpty()) {
 				return;
 			}
-			if (project.isDisposed()) {
-				disposed = true;
-				disposeFutures = new ArrayList<>(pendingReloadFutures);
-				pendingReloadFutures.clear();
-				pendingProgressCallbacks.clear();
-				pendingReloadReasons.clear();
-				pendingImmediateReload = false;
-				reloadInProgress = false;
+			reason = formatReloadReason(pendingReloadReasons);
+			callbacks = new ArrayList<>(pendingProgressCallbacks);
+			futures = drainPendingReloadsLocked();
+			disposed = filterDisposed || project.isDisposed();
+			if (disposed) {
 				disposeWaiters = drainCacheReadyWaitersLocked();
 			} else {
-				reloadInProgress = true;
-				reason = formatReloadReason(pendingReloadReasons);
-				pendingReloadReasons.clear();
-				callbacks = new ArrayList<>(pendingProgressCallbacks);
-				pendingProgressCallbacks.clear();
-				futures = new ArrayList<>(pendingReloadFutures);
-				pendingReloadFutures.clear();
-				pendingImmediateReload = false;
+				reloadState = ReloadState.RUNNING;
 			}
 		}
 
 		if (disposed) {
 			CancellationException exception = new CancellationException("Project disposed");
-			completeWaiters(disposeFutures, exception);
+			completeWaiters(futures, exception);
 			completeWaiters(disposeWaiters, exception);
 			return;
 		}
@@ -2804,20 +2670,37 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		// futures 已从 pendingReloadFutures 取走，重抛取消信号、Error、
 		// runReloadFileCache 的 filterDisposed 早退都会让它们永久失联。
 		Throwable reloadError = null;
+		String failureMessage = null;
 		try {
 			runReloadFileCache(reason, combineProgressCallbacks(callbacks));
 		} catch (Exception e) {
 			// 先记终态再传播：取消信号照旧原样抛出，但终态不能随之丢失
 			reloadError = e;
 			ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
-			logger.error(String.format("project[%s]: Error reloading file cache ( %s )", project.getName(), reason), e);
+			// 普通 Future 取消也必须结束整轮，由 finally 结算，不能记作索引故障。
+			if (e instanceof CancellationException) return;
+			failureMessage = Objects.toString(e.getMessage(), e.getClass().getSimpleName());
+			ExceptionHandling.logIndexingFailure(logger,
+					String.format("project[%s]: Error reloading file cache ( %s )", project.getName(), reason), e);
 		} catch (Error e) {
 			reloadError = e;
+			failureMessage = e.getClass().getSimpleName();
 			throw e;
 		} finally {
+			Throwable terminalState;
 			List<CompletableFuture<Void>> readyWaiters = Collections.emptyList();
 			synchronized (reloadLock) {
-				reloadInProgress = false;
+				terminalState = resolveReloadTerminalState(reloadError);
+				if (reloadState == ReloadState.ROOTS_CHANGED && !pendingReloadReasons.isEmpty()) {
+					// 根变更已经排队重建。旧轮不能报告成功，也不能取消正在等待新索引的手动请求。
+					pendingReloadFutures.addAll(futures);
+					pendingProgressCallbacks.addAll(callbacks);
+					futures.clear();
+				} else if (!filterDisposed && !(terminalState instanceof CancellationException)) {
+					// 取消既不代表失败，也不能把上一轮失败变成成功。
+					lastReloadFailure = failureMessage;
+				}
+				reloadState = ReloadState.IDLE;
 				if (!pendingReloadReasons.isEmpty()) {
 					// 还有排队中的重建，就绪等待者继续等下一次完成
 					scheduleReloadLocked();
@@ -2827,8 +2710,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 					readyWaiters = drainCacheReadyWaitersLocked();
 				}
 			}
-			Throwable terminalState = resolveReloadTerminalState(reloadError);
-			// 请求方已不在共享列表里，此处是唯一完成点，必须无条件结算
+			// 未移交给下一轮的请求在锁外统一结算。
 			completeWaiters(futures, terminalState);
 			// 就绪等待者仅在本轮收尾且无排队时唤醒；带上终态，避免把半截缓存当成成功
 			completeWaiters(readyWaiters, terminalState);
@@ -2847,6 +2729,9 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 */
 	@Nullable
 	private Throwable resolveReloadTerminalState(@Nullable Throwable error) {
+		if (reloadState == ReloadState.INVALIDATED) {
+			return new CancellationException("File cache cleared");
+		}
 		if (error instanceof ControlFlowException) {
 			return new CancellationException(
 					String.format("File cache reload canceled: %s", error.getClass().getSimpleName()));
@@ -2924,8 +2809,10 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		// ======== 阶段1: 无锁构建新缓存（耗时操作，不阻塞读操作） ========
 		List<String> newSrcRoots = getSourceRoots();
 		List<String> newExcludedRoots = getExcludedRoots();
-		List<String> newContentRoots = getContentRootPaths();
-		List<String> newLocalExactRoots = getLocalExactRoots();
+		VirtualFile[] content = projectRootManager.getContentRoots();
+		List<String> newContentRoots = collectRootPaths(Arrays.stream(content));
+		List<String> newLocalExactRoots = getLocalExactRoots(content);
+		DiskSearchScope newDiskSearchScope = new DiskSearchScope(collectDiskSearchRoots(content), newExcludedRoots);
 		Map<String, List<VirtualFile>> newFileCache = new HashMap<>();
 		Map<String, List<VirtualFile>> newFileBaseCache = new HashMap<>();
 
@@ -2933,15 +2820,17 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		ProgressTrackingIterator iterator = new ProgressTrackingIterator(
 				newFileCache, newFileBaseCache, progressCallback
 		);
-		projectRootManager.getFileIndex().iterateContent(iterator);
+		boolean completed = projectRootManager.getFileIndex().iterateContent(iterator);
+		if (reloadState != ReloadState.RUNNING || filterDisposed) return;
+		if (!completed) throw new CancellationException("File index traversal stopped");
 
-		int newIgnoredCount = iterator.getIgnoredCount();
+		Set<VirtualFile> newIgnoredFiles = iterator.getIgnoredFiles();
 		int indexedFiles = newFileCache.values().stream().mapToInt(List::size).sum();
 		// 发布最终进度：即使没有 scheduleReload 回调（如 open project），设置页也能收到
 		publishReloadProgress(
-				Math.max(iterator.getProcessedCount(), indexedFiles + newIgnoredCount),
+				Math.max(iterator.getProcessedCount(), indexedFiles + newIgnoredFiles.size()),
 				indexedFiles,
-				newIgnoredCount
+				newIgnoredFiles.size()
 		);
 
 		// 最后一次回调，确保显示最终数量（兼容现有 Integer 回调，值为已索引文件数）
@@ -2962,12 +2851,10 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		// ======== 阶段2: 短暂写锁，原子替换到主缓存（毫秒级） ========
 		cacheWriteLock.lock();
 		try {
-			if (filterDisposed) {
+			if (filterDisposed || reloadState != ReloadState.RUNNING) {
 				return;
 			}
-			int absorbedIgnored = absorbUnabsorbedDeltas(
-					newFileCache, newFileBaseCache, iterator.getIgnoredFiles()
-			);
+			absorbUnabsorbedDeltas(newFileCache, newFileBaseCache, newIgnoredFiles);
 			srcRoots = newSrcRoots;
 			excludedRoots = newExcludedRoots;
 			contentRoots = newContentRoots;
@@ -2977,8 +2864,9 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 			fileBaseCache.clear();
 			fileBaseCache.putAll(newFileBaseCache);
 			packageRootsSnapshot = null;
+			diskSearchScope = newDiskSearchScope;
 			invalidateTruncatedPathDiskCacheLocked();
-			ignoredFilesCount = newIgnoredCount + absorbedIgnored;
+			ignoredFiles = newIgnoredFiles;
 
 			// 在写锁内记录日志，确保 fileCache.size() 等读取一致
 			logCacheRebuild(reason, startTime);
@@ -2993,37 +2881,28 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 * <p>
 	 * FileIndex 仍滞后时 delta 必须 sticky：本轮 join 进 snapshot 后不能立刻清空，
 	 * 否则紧接着那次「为追上 FileIndex 而排队的全量」若 snapshot 仍缺该文件，会再次把 published 盖掉。
-	 *
-	 * @return 合并进来的忽略文件数，加到 snapshot 的 ignored 计数上
 	 */
-	private int absorbUnabsorbedDeltas(
+	private void absorbUnabsorbedDeltas(
 			@NotNull Map<String, List<VirtualFile>> snapshotFileCache,
 			@NotNull Map<String, List<VirtualFile>> snapshotFileBaseCache,
 			@NotNull Set<VirtualFile> ignoredInSnapshot
 	) {
-		int absorbedIgnored = 0;
 		Set<VirtualFile> stillPendingDeletes = new LinkedHashSet<>();
 		for (VirtualFile deleted : unabsorbedDeletes) {
-			boolean stillInIndexSnapshot = removeFileFromMaps(snapshotFileCache, snapshotFileBaseCache, deleted);
-			if (stillInIndexSnapshot) {
+			if (ignoredInSnapshot.remove(deleted)
+					|| removeFileFromMaps(snapshotFileCache, snapshotFileBaseCache, deleted)) {
 				stillPendingDeletes.add(deleted);
 			}
 		}
 		Set<VirtualFile> stillPendingAdds = new LinkedHashSet<>();
 		for (VirtualFile added : unabsorbedAdds) {
-			if (added == null || added.isDirectory() || !added.isValid()) {
+			if (added == null || !added.isValid() || added.isDirectory()) {
 				continue;
 			}
-			if (shouldIgnoreFile(added)) {
-				// 与非忽略分支同样按身份去重：本轮 FileIndex 已计入则不再补一次
-				if (!ignoredInSnapshot.contains(added)) {
-					absorbedIgnored++;
-				}
-				continue;
-			}
-			boolean alreadyInSnapshot = snapshotContains(snapshotFileCache, added);
-			addFileToMapsIfAbsent(snapshotFileCache, snapshotFileBaseCache, added);
-			if (!alreadyInSnapshot) {
+			boolean missing = shouldIgnoreFile(added)
+					? ignoredInSnapshot.add(added)
+					: addFileToMapsIfAbsent(snapshotFileCache, snapshotFileBaseCache, added);
+			if (missing) {
 				stillPendingAdds.add(added);
 			}
 		}
@@ -3031,34 +2910,25 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		unabsorbedDeletes.addAll(stillPendingDeletes);
 		unabsorbedAdds.clear();
 		unabsorbedAdds.addAll(stillPendingAdds);
-		return absorbedIgnored;
 	}
 
-	private static boolean snapshotContains(
-			@NotNull Map<String, List<VirtualFile>> fileCache,
-			@NotNull VirtualFile file
-	) {
-		List<VirtualFile> byName = fileCache.get(file.getName());
-		return byName != null && byName.contains(file);
-	}
-
-	private static void addFileToMapsIfAbsent(
+	private static boolean addFileToMapsIfAbsent(
 			@NotNull Map<String, List<VirtualFile>> fileCache,
 			@NotNull Map<String, List<VirtualFile>> fileBaseCache,
 			@NotNull VirtualFile file
 	) {
 		List<VirtualFile> byName = fileCache.computeIfAbsent(file.getName(), key -> new ArrayList<>());
-		if (!byName.contains(file)) {
-			byName.add(file);
-		}
+		if (byName.contains(file)) return false;
+		byName.add(file);
 		String basename = file.getNameWithoutExtension();
 		if (basename.isEmpty()) {
-			return;
+			return true;
 		}
 		List<VirtualFile> byBase = fileBaseCache.computeIfAbsent(basename, key -> new ArrayList<>());
 		if (!byBase.contains(file)) {
 			byBase.add(file);
 		}
+		return true;
 	}
 
 	private static boolean removeFileFromMaps(
@@ -3087,105 +2957,96 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		return removed;
 	}
 
-	/**
-	 * 增量删除：先记入未吸收 delta。reload / 全量窗口不改 published 表，只排队全量，由 swap 做 join。
-	 * 记 D 时必须失效磁盘 memo，否则 rebuild 窗口会继续吃到旧的「已证明没有」。
-	 */
 	void processPublishedDeletions(@NotNull List<VirtualFile> filesToDelete) {
-		processPublishedDeletions(filesToDelete, false);
+		applyVfsChanges(List.of(), filesToDelete, false, vfsGeneration);
 	}
 
-	private void processPublishedDeletions(@NotNull List<VirtualFile> filesToDelete, boolean deferPublishedUpdate) {
-		if (filesToDelete.isEmpty()) {
-			return;
-		}
+	void processPublishedAdditions(@NotNull List<VirtualFile> newFiles) {
+		applyVfsChanges(newFiles, List.of(), false, vfsGeneration);
+	}
+
+	private void applyVfsChanges(@NotNull List<VirtualFile> newFiles, @NotNull List<VirtualFile> filesToDelete,
+								 boolean deferPublishedUpdate, long generation) {
 		cacheWriteLock.lock();
 		try {
-			for (VirtualFile file : filesToDelete) {
-				if (file == null) {
-					continue;
-				}
-				unabsorbedAdds.remove(file);
-				unabsorbedDeletes.add(file);
-			}
-			// 只失效受影响的后缀，避免构建/git 期间的高频文件事件把整份 memo 反复清空
-			invalidateTruncatedPathDiskCacheForFilesLocked(filesToDelete);
-			// 必须在 defer 分支之前：reload 窗口内快照若保留已删 manifest 的根，会经磁盘重验误链；
-			// 重算时 isValid() 会排除已删 manifest，与 fileCache 口径一致。
-			invalidatePackageRootsIfManifestChangedLocked(filesToDelete);
-			if (deferPublishedUpdate || isReloadScheduledOrRunning()) {
-				reloadFileCache("vfs change");
+			// 校验、登记增量和排队全量共用 Clear 的写锁，避免清空后旧批次重新触发重建。
+			if (filterDisposed || generation != vfsGeneration) {
 				return;
 			}
-			// 递减要认忽略模式；本方法跑在 pooled 线程，不先装 matcher 则 shouldIgnoreFile 恒假。
-			prepareFilter();
-			int removedCount = 0;
-			for (VirtualFile file : filesToDelete) {
-				if (file == null) {
-					continue;
-				}
-				boolean removed = removeFileFromMaps(fileCache, fileBaseCache, file);
-				if (removed) {
-					removedCount++;
-				}
-				ignoredFilesCount = adjustIgnoredCountAfterRemoval(
-						removed, wasScannedAsIgnored(file), ignoredFilesCount);
+			boolean defer = deferPublishedUpdate || isReloadScheduledOrRunning();
+			if (!defer && !newFiles.isEmpty()) {
+				// 忽略匹配器是线程局部的，纯新增批次也必须在执行线程上初始化或更新。
+				prepareFilter();
 			}
-			logger.info(String.format("project[%s]: precise delete %d file(s), ignored now [%d]",
-					project.getName(), removedCount, ignoredFilesCount));
+			processPublishedDeletionsLocked(filesToDelete, defer);
+			processPublishedAdditionsLocked(newFiles, defer);
+			if (defer) {
+				reloadFileCache("vfs change");
+			}
 		} finally {
 			cacheWriteLock.unlock();
 		}
 	}
 
-	/**
-	 * 增量新增：先记入未吸收 delta。reload / 全量窗口不改 published 表，只排队全量，由 swap 做 join。
-	 */
-	void processPublishedAdditions(@NotNull List<VirtualFile> newFiles) {
-		processPublishedAdditions(newFiles, false);
+	/** 即使延迟发布也要登记删除并失效磁盘缓存，避免重建期间继续命中旧结果。 */
+	private void processPublishedDeletionsLocked(@NotNull List<VirtualFile> filesToDelete, boolean defer) {
+		if (filesToDelete.isEmpty()) return;
+		for (VirtualFile file : filesToDelete) {
+			if (file == null) {
+				continue;
+			}
+			unabsorbedAdds.remove(file);
+			unabsorbedDeletes.add(file);
+		}
+		// 只失效受影响的后缀，避免构建/git 期间的高频文件事件把整份 memo 反复清空
+		invalidateTruncatedPathDiskCacheForFilesLocked(filesToDelete);
+		// 必须在 defer 分支之前：reload 窗口内快照若保留已删 manifest 的根，会经磁盘重验误链；
+		// 重算时 isValid() 会排除已删 manifest，与 fileCache 口径一致。
+		invalidatePackageRootsIfManifestChangedLocked(filesToDelete);
+		if (defer) return;
+		int removedCount = 0;
+		for (VirtualFile file : filesToDelete) {
+			if (file == null) {
+				continue;
+			}
+			if (ignoredFiles.remove(file) || removeFileFromMaps(fileCache, fileBaseCache, file)) {
+				removedCount++;
+			}
+		}
+		logger.info(String.format("project[%s]: precise delete %d file(s), ignored now [%d]",
+				project.getName(), removedCount, ignoredFiles.size()));
 	}
 
-	private void processPublishedAdditions(@NotNull List<VirtualFile> newFiles, boolean deferPublishedUpdate) {
-		if (newFiles.isEmpty()) {
-			return;
+	/** 延迟发布的新增仍要记入增量，由换表时合并。 */
+	private void processPublishedAdditionsLocked(@NotNull List<VirtualFile> newFiles, boolean defer) {
+		if (newFiles.isEmpty()) return;
+		for (VirtualFile file : newFiles) {
+			if (file == null || !file.isValid() || file.isDirectory()) {
+				continue;
+			}
+			unabsorbedDeletes.remove(file);
+			unabsorbedAdds.add(file);
 		}
-		cacheWriteLock.lock();
-		try {
-			for (VirtualFile file : newFiles) {
-				if (file == null || file.isDirectory()) {
-					continue;
-				}
-				unabsorbedDeletes.remove(file);
-				unabsorbedAdds.add(file);
+		// 同删除路径：按受影响后缀精准失效，而不是清空整份 memo
+		invalidateTruncatedPathDiskCacheForFilesLocked(newFiles);
+		invalidatePackageRootsIfManifestChangedLocked(newFiles);
+		if (defer) return;
+		int addedCount = 0;
+		int ignoredBefore = ignoredFiles.size();
+		for (VirtualFile file : newFiles) {
+			if (file == null || !file.isValid() || file.isDirectory()) {
+				continue;
 			}
-			// 同删除路径：按受影响后缀精准失效，而不是清空整份 memo
-			invalidateTruncatedPathDiskCacheForFilesLocked(newFiles);
-			// 与删除路径同口径，放在 defer 分支之前
-			invalidatePackageRootsIfManifestChangedLocked(newFiles);
-			if (deferPublishedUpdate || isReloadScheduledOrRunning()) {
-				reloadFileCache("vfs change");
-				return;
-			}
-			int addedCount = 0;
-			int ignoredCount = 0;
-			for (VirtualFile file : newFiles) {
-				if (file == null || file.isDirectory()) {
-					continue;
-				}
-				if (shouldIgnoreFile(file)) {
-					ignoredCount++;
-					ignoredFilesCount++;
-					continue;
-				}
-				addFileToMapsIfAbsent(fileCache, fileBaseCache, file);
+			if (shouldIgnoreFile(file)) {
+				ignoredFiles.add(file);
+			} else if (addFileToMapsIfAbsent(fileCache, fileBaseCache, file)) {
 				addedCount++;
 			}
-			if (addedCount > 0 || ignoredCount > 0) {
-				logger.info(String.format("project[%s]: add %d file(s), ignored %d file(s), ignored total [%d]",
-						project.getName(), addedCount, ignoredCount, ignoredFilesCount));
-			}
-		} finally {
-			cacheWriteLock.unlock();
+		}
+		int ignoredCount = ignoredFiles.size() - ignoredBefore;
+		if (addedCount > 0 || ignoredCount > 0) {
+			logger.info(String.format("project[%s]: add %d file(s), ignored %d file(s), ignored total [%d]",
+					project.getName(), addedCount, ignoredCount, ignoredFiles.size()));
 		}
 	}
 
@@ -3219,21 +3080,25 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 			@NotNull List<VirtualFile> filesToDelete,
 			boolean needsFullRebuild
 	) {
+		ApplicationManager.getApplication().executeOnPooledThread(
+				createVfsUpdateTask(newFiles, filesToDelete, needsFullRebuild));
+	}
+
+	/** 提交前捕获代次；包级可见，供测试精确控制已排队任务的执行顺序。 */
+	Runnable createVfsUpdateTask(@NotNull List<VirtualFile> newFiles, @NotNull List<VirtualFile> filesToDelete,
+								boolean needsFullRebuild) {
+		long generation = vfsGeneration;
 		boolean deferPublishedUpdate = !isCacheInitialized() || needsFullRebuild || isReloadScheduledOrRunning();
-		ApplicationManager.getApplication().executeOnPooledThread(() -> {
+		return () -> {
 			try {
-				boolean defer = deferPublishedUpdate || isReloadScheduledOrRunning();
-				processPublishedDeletions(filesToDelete, defer);
-				processPublishedAdditions(newFiles, defer);
-				if (defer) {
-					reloadFileCache("vfs change");
-				}
+				applyVfsChanges(newFiles, filesToDelete, deferPublishedUpdate, generation);
 			} catch (Exception e) {
 				ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
-				logger.error(String.format("project[%s]: Error processing VFS events asynchronously",
-						project.getName()), e);
+				ExceptionHandling.logIndexingFailure(logger,
+						String.format("project[%s]: Error processing VFS events asynchronously",
+								project.getName()), e);
 			}
-		});
+		};
 	}
 
 	boolean isUnabsorbedAdd(@NotNull VirtualFile file) {
@@ -3262,14 +3127,6 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		return truncatedPathDiskCache.get(suffix);
 	}
 
-	int firstDirLocationsCacheSize() {
-		return firstDirLocationsCache.size();
-	}
-
-	void putFirstDirLocationsCacheForTest(@NotNull String firstDir, @NotNull List<String> dirPaths) {
-		putFirstDirLocationsCacheIfCurrent(firstDir, dirPaths, truncatedPathDiskCacheEpoch.get());
-	}
-
 	void putTruncatedPathDiskCacheForTest(@NotNull String suffix, @NotNull DiskSearchResult result) {
 		putTruncatedPathDiskCacheIfCurrent(suffix, result, truncatedPathDiskCacheEpoch.get());
 	}
@@ -3282,12 +3139,10 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 */
 	private void logCacheRebuild(String reason, long startTime) {
 		String state = cacheInitialized ? "reload" : "init";
+		String ignoredSummary = ignoredFiles.isEmpty() ? "" : String.format(", ignored[%d]", ignoredFiles.size());
 		if (!cacheInitialized) {
-			String notificationMessage = String.format("fileCache[%d], fileBaseCache[%d]", 
-					fileCache.size(), fileBaseCache.size());
-			if (config.useIgnorePattern && ignoredFilesCount > 0) {
-				notificationMessage += String.format(", ignored[%d]", ignoredFilesCount);
-			}
+			String notificationMessage = String.format("fileCache[%d], fileBaseCache[%d]%s",
+					fileCache.size(), fileBaseCache.size(), ignoredSummary);
 			notifyUser(
 					String.format("%s file cache ( %s )", state, reason),
 					notificationMessage
@@ -3302,10 +3157,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 				"project[%s]: %s file cache ( %s ): fileCache[%d], fileBaseCache[%d], duration[%dms]",
 				project.getName(), state, reason, fileCache.size(), fileBaseCache.size(), lastRebuildDuration
 		);
-		if (config.useIgnorePattern && ignoredFilesCount > 0) {
-			logMessage += String.format(", ignored[%d]", ignoredFilesCount);
-		}
-		logger.info(logMessage);
+		logger.info(logMessage + ignoredSummary);
 	}
 
 	/**
@@ -3313,8 +3165,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 */
 	private class ProgressTrackingIterator extends AwesomeProjectFilesIterator {
 		private int processedCount = 0;
-		private int localIgnoredCount = 0;
-		private final Set<VirtualFile> ignoredFiles = new HashSet<>();
+		private final Set<VirtualFile> scannedIgnoredFiles = new HashSet<>();
 		private long lastCallbackTime = 0;
 		private static final long CALLBACK_INTERVAL_MS = 50; // 50ms间隔
 		private final Consumer<Integer> progressCallback;
@@ -3328,6 +3179,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 
 		@Override
 		public boolean processFile(VirtualFile fileOrDir) {
+			if (reloadState != ReloadState.RUNNING || filterDisposed) return false;
 			try {
 				// 跳过目录，直接返回继续迭代
 				if (fileOrDir.isDirectory()) {
@@ -3345,8 +3197,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 
 				// 在索引阶段就应用忽略模式过滤，减少无效索引
 				if (shouldIgnoreFile(fileOrDir)) {
-					localIgnoredCount++;
-					ignoredFiles.add(fileOrDir);
+					scannedIgnoredFiles.add(fileOrDir);
 					// 被忽略的文件不添加到缓存，但仍触发进度回调
 					triggerProgressCallback();
 					return true;
@@ -3360,6 +3211,10 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 				return result;
 			} catch (Exception e) {
 				ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
+				// 取消和存储故障都必须中止本轮，不能跳过当前文件再发布残缺索引。
+				if (e instanceof CancellationException || ExceptionHandling.checkPlatformStorageFailure(e)) {
+					throw e;
+				}
 				// 记录错误但不中断整个索引过程，继续处理其他文件
 				logger.error(String.format("project[%s]: Error processing file during indexing: %s",
 						project.getName(), fileOrDir.getPath()), e);
@@ -3375,20 +3230,17 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 			long currentTime = System.currentTimeMillis();
 			if (processedCount % 5 == 0 || (currentTime - lastCallbackTime) >= CALLBACK_INTERVAL_MS) {
 				lastCallbackTime = currentTime;
-				publishReloadProgress(processedCount, processedCount - localIgnoredCount, localIgnoredCount);
+				int ignored = scannedIgnoredFiles.size();
+				publishReloadProgress(processedCount, processedCount - ignored, ignored);
 				if (progressCallback != null) {
 					progressCallback.accept(processedCount);
 				}
 			}
 		}
 
-		public int getIgnoredCount() {
-			return localIgnoredCount;
-		}
-
 		@NotNull
 		Set<VirtualFile> getIgnoredFiles() {
-			return ignoredFiles;
+			return scannedIgnoredFiles;
 		}
 
 		public int getProcessedCount() {
@@ -3406,6 +3258,15 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 * 这样可以确保缓存始终与项目文件系统保持同步
 	 */
 	private void createFileCache() {
+		// 先监听根变更，避免首次重建采集快照后、订阅前漏掉一次边界变化。
+		messageBusConnection = project.getMessageBus().connect(this);
+		messageBusConnection.subscribe(ModuleRootListener.TOPIC, new ModuleRootListener() {
+			@Override
+			public void rootsChanged(@NotNull ModuleRootEvent event) {
+				invalidateProjectRoots();
+			}
+		});
+
 		// 初始缓存构建始终异步执行，不阻塞任何线程
 		// 原因：此方法在 ConcurrentHashMap.computeIfAbsent 的 lambda 内被调用，
 		// 同步等待会将阻塞传导到 CHM 的桶锁上，导致所有并发调用 getDefaultFilters() 的线程被阻塞
@@ -3413,9 +3274,6 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		scheduleReloadAsync("open project", null, true);
 		logger.info(String.format("project[%s]: file cache initialization scheduled asynchronously",
 				project.getName()));
-
-		// 创建 MessageBus 连接并传入 this 作为父 Disposable，确保在 dispose() 时自动断开连接
-		messageBusConnection = project.getMessageBus().connect(this);
 
 		// 订阅 DumbMode 事件（Project 级别）
 		messageBusConnection.subscribe(DumbService.DUMB_MODE, new DumbService.DumbModeListener() {
@@ -3447,7 +3305,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	class FileCacheUpdateListener implements BulkFileListener {
 		/**
 		 * 事件分类结果。
-		 * needsFullRebuild：rename/move/整目录删除会丢掉忽略文件身份，标量 ignoredFilesCount 无法增量做准。
+		 * 重命名、移动或整目录删除可能影响多个缓存键，需全量重建。
 		 */
 		private record EventClassification(
 				List<VirtualFile> newFiles,
@@ -3472,8 +3330,9 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 				dispatchClassifiedVfsChanges(result.newFiles, result.filesToDelete, result.needsFullRebuild);
 			} catch (Exception e) {
 				ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
-				logger.error(String.format("project[%s]: Error handling VFS events",
-						project.getName()), e);
+				ExceptionHandling.logIndexingFailure(logger,
+						String.format("project[%s]: Error handling VFS events",
+								project.getName()), e);
 			}
 		}
 
@@ -3561,16 +3420,6 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 					&& e.getOldValue() != null;
 		}
 
-		/** 精准删除单文件：命中缓存则只删条目；未命中且确曾忽略才递减计数 */
-		private void processPublishedDeletions(List<VirtualFile> filesToDelete) {
-			AwesomeLinkFilter.this.processPublishedDeletions(filesToDelete);
-		}
-
-		/** 处理新增文件（应用忽略模式过滤），被忽略的文件计入 ignoredFilesCount */
-		private void processPublishedAdditions(List<VirtualFile> newFiles) {
-			AwesomeLinkFilter.this.processPublishedAdditions(newFiles);
-		}
-
 		/** 判断文件是否在项目内容中 */
 		private boolean isFileInProjectScope(@NotNull VirtualFile file, boolean isDelete) {
 			if (isDelete) {
@@ -3598,8 +3447,8 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	}
 
 	/** 与文件缓存同轮收集根来源，磁盘移走根后仍按本机根处理，不能留下旧候选。 */
-	private List<String> getLocalExactRoots() {
-		List<VirtualFile> roots = new ArrayList<>(Arrays.asList(projectRootManager.getContentRoots()));
+	private List<String> getLocalExactRoots(VirtualFile[] content) {
+		List<VirtualFile> roots = new ArrayList<>(Arrays.asList(content));
 		roots.addAll(Arrays.asList(projectRootManager.getContentSourceRoots()));
 		Set<String> paths = new LinkedHashSet<>();
 		for (VirtualFile root : roots) {
@@ -3627,47 +3476,14 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 */
 	@NotNull
 	private List<String> getExcludedRoots() {
-		List<String> roots = new ArrayList<>();
-		try {
-			for (Module module : ModuleManager.getInstance(project).getModules()) {
-				for (VirtualFile excluded : ModuleRootManager.getInstance(module).getExcludeRoots()) {
-					String path = normalizePathSeparators(excluded.getPath());
-					while (path.endsWith("/") && path.length() > 1) {
-						path = path.substring(0, path.length() - 1);
-					}
-					if (!path.isEmpty() && !roots.contains(path)) {
-						roots.add(path);
-					}
-				}
-			}
-		} catch (Exception e) {
-			ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
-			logger.warn(String.format("project[%s]: failed to collect excluded roots", project.getName()), e);
-		}
-		return roots;
+		return collectRootPaths(Arrays.stream(ModuleManager.getInstance(project).getModules())
+				.flatMap(module -> Arrays.stream(ModuleRootManager.getInstance(module).getExcludeRoots())));
 	}
 
-	/**
-	 * 收集 content root 路径快照，口径与 {@link #getExcludedRoots()} 相同。
-	 */
-	@NotNull
-	private List<String> getContentRootPaths() {
-		List<String> roots = new ArrayList<>();
-		try {
-			for (VirtualFile contentRoot : projectRootManager.getContentRoots()) {
-				String path = normalizePathSeparators(contentRoot.getPath());
-				while (path.endsWith("/") && path.length() > 1) {
-					path = path.substring(0, path.length() - 1);
-				}
-				if (!path.isEmpty() && !roots.contains(path)) {
-					roots.add(path);
-				}
-			}
-		} catch (Exception e) {
-			ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
-			logger.warn(String.format("project[%s]: failed to collect content roots", project.getName()), e);
-		}
-		return roots;
+	/** 根目录决定磁盘查找边界。收集失败时交由重建入口统一处理，不能发布部分结果。 */
+	List<String> collectRootPaths(Stream<VirtualFile> roots) {
+		return roots.map(root -> stripTrailingSlashes(normalizePathSeparators(root.getPath())))
+				.filter(path -> !path.isEmpty()).distinct().toList();
 	}
 
 	/**
@@ -3810,7 +3626,8 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 
 		List<FileLinkMatch> results = new LinkedList<>();
 		prepareFilter();
-		line = preprocessLine(line);
+		MatchLine input = preprocessLine(line);
+		line = input.text();
 
 		final Matcher fileMatcher = this.fileMatcher.get().reset(line);
 		int cursor = 0;
@@ -3823,7 +3640,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 				int tokenEnd = tokenStart;
 				while (tokenEnd < plainEnd && !Character.isWhitespace(line.charAt(tokenEnd))) tokenEnd++;
 				// 普通 token 超过分块上限时整段跳过，既不触发递归正则，也不链尾部碎片。
-				if (tokenEnd - tokenStart > Math.max(1, config.LINE_MAX_LENGTH) && config.LIMIT_LINE_LENGTH) {
+				if (config.LIMIT_LINE_LENGTH && tokenEnd - tokenStart > config.effectiveLineMaxLength()) {
 					collectPathMatches(fileMatcher, line, regionStart, tokenStart, results);
 					regionStart = tokenEnd;
 				}
@@ -3846,6 +3663,11 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 			}
 		}
 
+		// 忽略规则依赖去色后的上下文，完成判断后再换回原文坐标。
+		if (input.offsets() != null) {
+			results.replaceAll(m -> new FileLinkMatch(m.match, m.path, input.start(m.start), input.end(m.end),
+					m.linkedRow, m.linkedCol, m.literalPath));
+		}
 		return results;
 	}
 
@@ -4118,66 +3940,46 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 */
 	@NotNull
 	public List<URLLinkMatch> detectURLs(@NotNull String line) {
-		// 检查配置：如果禁用URL搜索，直接返回空列表
-		if (!config.searchUrls) {
-			return Collections.emptyList();
+		return config.searchUrls ? scanUrls(line, false) : List.of();
+	}
+
+	private List<URLLinkMatch> scanUrls(String line, boolean cutUrl) {
+		MatchLine input = preprocessLine(line);
+		Matcher matcher = urlMatcher.get().reset(input.text());
+		List<URLLinkMatch> results = new ArrayList<>();
+		while (matcher.find()) {
+			// 先按正则原始区间判断，避免把截断处的查询符或句点当成句末标点。
+			if (cutUrl && matcher.end() == input.text().length()) break;
+			int start = matcher.start("protocol");
+			int end = urlEnd(input.text(), start, matcher.end());
+			String url = removeDoubleWidthCharMarkers(input.text().substring(start, end));
+			results.add(new URLLinkMatch(url, input.start(start), input.end(end)));
 		}
+		return results;
+	}
 
-		// 预处理：根据配置决定是否移除ANSI转义序列
-		line = preprocessLine(line);
-
-		// 获取线程本地的URL匹配器实例
-		final Matcher urlMatcher = this.urlMatcher.get();
-		// 重置匹配器并设置新的输入文本
-		urlMatcher.reset(line);
-		// 创建结果列表用于存储所有匹配到的URL链接
-		final List<URLLinkMatch> results = new LinkedList<>();
-		// 循环查找所有匹配的URL
-		while (urlMatcher.find()) {
-			// 从正则表达式的命名捕获组"link"中提取匹配的URL字符串
-			String match = urlMatcher.group("link");
-			// 检查匹配结果是否为空，如果为空则记录错误并跳过当前匹配
-			if (null == match) {
-				logger.error("Regex group 'link' was NULL while trying to match url line: " + line);
+	/** 长地址可能跨越多个块，只扫描一次，避免每剥掉一个右括号就重新扫描和复制整条地址。 */
+	private static int urlEnd(String text, int start, int end) {
+		if (".,;?)".indexOf(text.charAt(end - 1)) < 0) return end;
+		int keep = start;
+		int opens = 0;
+		boolean queryOrFragment = false;
+		for (int i = start; i < end; i++) {
+			char c = text.charAt(i);
+			if (c == '.' || c == ',' || c == ';') continue;
+			if (c == '(') opens++;
+			if (c == ')') {
+				if (opens == 0) continue;
+				opens--;
+			}
+			if (c == '?' && !queryOrFragment) {
+				queryOrFragment = true;
 				continue;
 			}
-
-			// 移除双宽字符标记（如中文字符的特殊标记）
-			match = removeDoubleWidthCharMarkers(match);
-
-			// 初始化起始偏移量，用于调整URL在原文本中的起始位置
-			int startOffset = 0;
-			// 初始化结束偏移量，用于调整URL在原文本中的结束位置
-			int endOffset = 0;
-
-			// 处理单引号或左括号起始包围（URL_PATTERN 字符集不含单引号，右侧单引号不会进入匹配，无需剥离）
-			if (match.startsWith("'") || match.startsWith("(")) {
-				startOffset = 1;
-				match = match.substring(1);
-			}
-
-			// 循环剥离句末标点符号（. , ;、非查询/锚点的末尾 ?）与未配平的外层右括号 ')'
-			while (match.length() > 1) {
-				char last = match.charAt(match.length() - 1);
-				if (last == ')' && hasUnbalancedClosingChar(match, '(', ')')) {
-					endOffset++;
-					match = match.substring(0, match.length() - 1);
-				} else if (last == '.' || last == ',' || last == ';') {
-					endOffset++;
-					match = match.substring(0, match.length() - 1);
-				} else if (last == '?' && match.indexOf('?') == match.length() - 1 && match.indexOf('#') < 0) {
-					endOffset++;
-					match = match.substring(0, match.length() - 1);
-				} else {
-					break;
-				}
-			}
-
-			// 将处理后的URL链接匹配结果添加到结果列表中，包含URL文本和调整后的位置信息
-			results.add(new URLLinkMatch(match, urlMatcher.start() + startOffset, urlMatcher.end() - endOffset));
+			if (c == '#') queryOrFragment = true;
+			keep = i + 1;
 		}
-		// 返回所有匹配到的URL链接列表
-		return results;
+		return keep;
 	}
 
 	/**
@@ -4226,113 +4028,117 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 
 	// ==================== 公共API：索引管理 ====================
 
-	/**
-	 * 手动重建文件索引
-	 * 清空现有缓存并重新遍历项目文件
-	 */
-	public void manualRebuild() {
-		scheduleManualRebuild(null);
-	}
-
-	/**
-	 * 手动重建文件索引（带进度回调）
-	 * @param progressCallback 进度回调函数，参数为已处理的文件数
-	 */
-	public void manualRebuild(Consumer<Integer> progressCallback) {
-		scheduleManualRebuild(progressCallback);
-	}
-
-	/**
-	 * 调度手动重建缓存
-	 * <p>
-	 * 线程安全说明：
-	 * <ul>
-	 *   <li>如果在 EDT 上调用（如通知栏的 "Reload file cache" 按钮），则仅异步调度，不阻塞 EDT</li>
-	 *   <li>如果在非 EDT 上调用（如 {@link awesome.console.config.IndexManagementService} 中通过
-	 *       {@code executeOnPooledThread} 调度的后台线程），则同步等待重建完成（带超时保护），
-	 *       阻塞的是后台池化线程，不会影响 UI 响应</li>
-	 * </ul>
-	 *
-	 * @param progressCallback 进度回调函数，参数为已处理的文件数；可为 null
-	 */
-	private void scheduleManualRebuild(@Nullable Consumer<Integer> progressCallback) {
-		CompletableFuture<Void> future = scheduleReloadAsync("manual", progressCallback, true);
-		// 仅在非 EDT 线程上同步等待，避免阻塞 UI
-		// 当前调用路径保障：
-		// 1. IndexManagementService.rebuildIndex() 通过 executeOnPooledThread 在后台线程调用
-		// 2. notifyUser 的 NotificationAction 点击回调在 EDT 上执行，此处会跳过等待
-		if (!ApplicationManager.getApplication().isDispatchThread()) {
-			awaitReloadCompletion(future, "manual rebuild");
+	/** 重建入口已记录的失败。保留原始原因，调用方只需反馈操作结果。 */
+	public static final class ReloadFailedException extends IllegalStateException {
+		private ReloadFailedException(Throwable cause) {
+			super("manual rebuild failed: " + (cause == null ? "unknown error" : cause.getMessage()), cause);
 		}
 	}
 
-	/**
-	 * 同步等待缓存重建完成（带超时保护）
-	 * <p>
-	 * 成功正常返回；超时与失败抛 {@link IllegalStateException}；取消与中断抛
-	 * {@link CancellationException}。四种终态不能压平成「正常返回」，否则调用方
-	 * （{@link awesome.console.config.IndexManagementService#rebuildIndex}）
-	 * 会读旧快照发出「重建成功」通知。抛出的都不是 {@link ControlFlowException}，
-	 * 确保调用方 catch 能稳定进入失败分支。
-	 *
-	 * @param future  缓存重建的 Future
-	 * @param context 操作上下文描述，用于日志输出
-	 */
-	private void awaitReloadCompletion(CompletableFuture<Void> future, String context) {
+	/** 仅手动等待超时，后台重建仍可正常结束。 */
+	public static final class ReloadTimeoutException extends IllegalStateException {
+		private ReloadTimeoutException(long timeoutMs, TimeoutException cause) {
+			super("manual rebuild timed out after " + timeoutMs + " ms", cause);
+		}
+	}
+
+	/** 在新索引构建成功前保留当前缓存。 */
+	public void manualRebuild() {
+		manualRebuild(null);
+	}
+
+	/** EDT 只调度；设置页的后台线程则等待本轮结果，避免用旧索引报告成功。 */
+	public void manualRebuild(@Nullable Consumer<Integer> progressCallback) {
+		CompletableFuture<Void> future = scheduleReloadAsync("manual", progressCallback, true);
+		if (ApplicationManager.getApplication().isDispatchThread()) {
+			return;
+		}
+
 		long timeoutMs = manualRebuildTimeoutMs;
 		try {
 			future.get(timeoutMs, TimeUnit.MILLISECONDS);
 		} catch (TimeoutException e) {
-			logger.warn(String.format("project[%s]: %s timed out after %d ms",
-					project.getName(), context, timeoutMs));
-			// 超时不是完成：调用方若当成正常返回，会用旧快照发 onComplete/成功通知。
-			throw new IllegalStateException(
-					String.format("%s timed out after %d ms", context, timeoutMs), e);
+			ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
+			throw new ReloadTimeoutException(timeoutMs, e);
 		} catch (InterruptedException e) {
+			ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
 			Thread.currentThread().interrupt();
-			logger.warn(String.format("project[%s]: %s interrupted", project.getName(), context));
-			// 等待被打断不等于重建完成，重建很可能仍在后台进行
-			throw new CancellationException(String.format("%s interrupted", context));
-		} catch (CancellationException e) {
-			// future.get() 对取消终态不做 ExecutionException 包装，直接原样抛出
-			logger.info(String.format("project[%s]: %s canceled", project.getName(), context));
-			throw e;
+			throw new CancellationException("manual rebuild interrupted");
 		} catch (ExecutionException e) {
-			Throwable cause = e.getCause();
-			if (cause instanceof CancellationException) {
-				logger.info(String.format("project[%s]: %s canceled", project.getName(), context));
-				throw new CancellationException(String.format("%s canceled", context));
+			ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
+			if (e.getCause() instanceof CancellationException cancellation) {
+				throw cancellation;
 			}
-			// 用 warn 而非 error：失败会上抛，由调用方统一记 error
-			logger.warn(String.format("project[%s]: %s failed", project.getName(), context), cause);
-			throw new IllegalStateException(
-					String.format("%s failed: %s", context, cause == null ? "unknown error" : cause.getMessage()),
-					cause);
+			throw new ReloadFailedException(e.getCause());
 		}
+	}
+
+	/** 根变更后，旧索引和磁盘搜索范围都不再可信；保留排队请求和就绪等待者。 */
+	private void invalidateProjectRoots() {
+		cacheWriteLock.lock();
+		try {
+			if (filterDisposed || project.isDisposed()) return;
+			srcRoots = List.of();
+			contentRoots = List.of();
+			localExactRoots = List.of();
+			excludedRoots = List.of();
+			diskSearchScope = new DiskSearchScope(List.of(), List.of());
+			clearPublishedCacheLocked();
+			synchronized (reloadLock) {
+				if (reloadState == ReloadState.RUNNING) {
+					reloadState = ReloadState.ROOTS_CHANGED;
+				}
+				latestReloadProgress = null;
+				reloadFileCache("project roots changed");
+			}
+		} finally {
+			cacheWriteLock.unlock();
+		}
+	}
+
+	/** 仅清空已发布的数据和旧代增量；是否保留根快照及未完成的请求由调用方决定。 */
+	private void clearPublishedCacheLocked() {
+		fileCache.clear();
+		fileBaseCache.clear();
+		packageRootsSnapshot = null;
+		invalidateTruncatedPathDiskCacheLocked();
+		unabsorbedAdds.clear();
+		unabsorbedDeletes.clear();
+		cacheInitialized = false;
+		lastRebuildTime = 0;
+		lastRebuildDuration = 0;
+		ignoredFiles = new HashSet<>();
+		vfsGeneration++;
 	}
 
 	/**
 	 * 清除文件缓存
-	 * 删除所有索引数据，将在下次需要时自动重建。
+	 * 清空索引数据，直到新的文件变更或重建请求到来。
 	 * 忽略计数来自同一次重建，必须与 map 一起归零，否则扫描总数会变成「空缓存 + 过时忽略数」。
 	 */
 	public void clearCache() {
+		List<CompletableFuture<Void>> canceled;
+		List<CompletableFuture<Void>> waiters;
 		cacheWriteLock.lock();
 		try {
-			fileCache.clear();
-			fileBaseCache.clear();
-			packageRootsSnapshot = null;
-			invalidateTruncatedPathDiskCacheLocked();
-			unabsorbedAdds.clear();
-			unabsorbedDeletes.clear();
-			cacheInitialized = false;
-			lastRebuildTime = 0;
-			lastRebuildDuration = 0;
-			ignoredFilesCount = 0;
-			logger.info(String.format("project[%s]: cache cleared manually", project.getName()));
+			clearPublishedCacheLocked();
+			synchronized (reloadLock) {
+				reloadRevision++;
+				if (reloadState != ReloadState.IDLE) {
+					reloadState = ReloadState.INVALIDATED;
+				}
+				canceled = drainPendingReloadsLocked();
+				waiters = drainCacheReadyWaitersLocked();
+				lastReloadFailure = null;
+				latestReloadProgress = null;
+			}
 		} finally {
 			cacheWriteLock.unlock();
 		}
+		// 请求被取消，但只等待当前缓存就绪的设置页应读取清空后的统计。回调必须在锁外执行。
+		completeWaiters(canceled, new CancellationException("File cache cleared"));
+		completeWaiters(waiters, null);
+		logger.info(String.format("project[%s]: cache cleared manually", project.getName()));
 	}
 
 	/**
@@ -4392,7 +4198,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 				fileCache.size(),
 				fileBaseCache.size(),
 				totalCachedFiles,
-				ignoredFilesCount,
+				ignoredFiles.size(),
 				lastRebuildTime,
 				lastRebuildDuration
 			);
@@ -4408,12 +4214,17 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		return cacheInitialized;
 	}
 
+	public long getReloadRevision() {
+		return reloadRevision;
+	}
+
 	/**
 	 * 是否已调度或正在执行缓存重建（含首次初始化和后续 rebuild）
 	 */
 	public boolean isReloadScheduledOrRunning() {
 		synchronized (reloadLock) {
-			return reloadInProgress || !pendingReloadReasons.isEmpty();
+			if (filterDisposed || project.isDisposed()) return false;
+			return reloadState == ReloadState.RUNNING || !pendingReloadReasons.isEmpty();
 		}
 	}
 
@@ -4429,12 +4240,17 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	/**
 	 * 等待当前已调度或正在执行的缓存重建完成。
 	 * <p>
-	 * 若当前没有重建任务（已初始化且空闲，或已被 Clear），则立即完成，不会额外触发重建。
+	 * 空闲时立即返回最近一次重建结果，不触发重试；Clear 后恢复为空闲成功状态，释放后立即取消。
 	 */
 	public CompletableFuture<Void> whenCacheReady() {
 		synchronized (reloadLock) {
-			if (!reloadInProgress && pendingReloadReasons.isEmpty()) {
-				return CompletableFuture.completedFuture(null);
+			if (filterDisposed || project.isDisposed()) {
+				return CompletableFuture.failedFuture(new CancellationException("Filter or project disposed"));
+			}
+			if (reloadState != ReloadState.RUNNING && pendingReloadReasons.isEmpty()) {
+				String failure = lastReloadFailure;
+				return failure == null ? CompletableFuture.completedFuture(null)
+						: CompletableFuture.failedFuture(new IllegalStateException(failure));
 			}
 			CompletableFuture<Void> future = new CompletableFuture<>();
 			cacheReadyWaiters.add(future);
@@ -4451,8 +4267,9 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	public void addReloadProgressListener(@NotNull Consumer<ReloadProgress> listener) {
 		ReloadProgress latestToReplay;
 		synchronized (reloadLock) {
+			if (filterDisposed || project.isDisposed()) return;
 			reloadProgressListeners.add(listener);
-			latestToReplay = reloadInProgress ? latestReloadProgress : null;
+			latestToReplay = reloadState == ReloadState.RUNNING ? latestReloadProgress : null;
 		}
 		if (latestToReplay != null) {
 			try {
@@ -4476,6 +4293,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 * 向实时监听器发布进度（每 5 个文件或 50ms 一次）
 	 */
 	private void publishReloadProgress(int processedCount, int indexedCount, int ignoredCount) {
+		if (filterDisposed || reloadState != ReloadState.RUNNING) return;
 		ReloadProgress progress = new ReloadProgress(processedCount, indexedCount, ignoredCount);
 		latestReloadProgress = progress;
 		for (Consumer<ReloadProgress> listener : reloadProgressListeners) {
@@ -4499,66 +4317,15 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 	 */
 	@Override
 	public void configChanged(AwesomeConsoleConfigListener.ConfigChangeType changeType) {
+		if (!changeType.requiresIndexRebuild()) return;
 		try {
-			switch (changeType) {
-				case SEARCH_FILES_CHANGED:
-				case SEARCH_CLASSES_CHANGED:
-				case FILE_TYPES_CHANGED:
-					// 这些变更需要重建缓存
-					logger.info(String.format("project[%s]: Config changed (%s), rebuilding cache", 
-						project.getName(), changeType.name().toLowerCase()));
-					reloadFileCache("config changed: " + changeType.name().toLowerCase());
-					break;
-			case IGNORE_PATTERN_CHANGED:
-					// 忽略模式变更：必须完全重建缓存
-					// 原因：
-					// 1. 当忽略模式放宽时（如从"node_modules"改为"test"），增量清理无法添加回之前被忽略的文件
-					// 2. 索引阶段已过滤被忽略文件，这些文件根本不在缓存中，无法通过增量方式恢复
-					// 3. 完全重建可确保ignoredFilesCount统计准确
-					logger.info(String.format("project[%s]: Ignore pattern changed, rebuilding cache", 
-						project.getName()));
-					reloadFileCache("ignore pattern changed");
-					break;
-				case OTHER_CHANGED:
-					// 其他变更不需要重建缓存，只记录日志
-					logger.info(String.format("project[%s]: Config changed (%s), no cache rebuild needed", 
-						project.getName(), changeType.name().toLowerCase()));
-					break;
-				default:
-					logger.warn(String.format("project[%s]: Unknown config change type: %s", 
-						project.getName(), changeType));
-					break;
-			}
+			// 放宽忽略规则时，原来被剔除的文件只能通过重新扫描找回。
+			reloadFileCache("config changed: " + changeType);
 		} catch (Exception e) {
 			ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
-			logger.error(String.format("project[%s]: Error handling config change (%s)", 
+			ExceptionHandling.logIndexingFailure(logger, String.format("project[%s]: Error handling config change (%s)",
 				project.getName(), changeType), e);
 		}
-	}
-
-	/**
-	 * 单文件删除后的忽略计数。
-	 * 命中缓存说明当初是匹配文件，不能减忽略数；
-	 * 未命中必须确认当初会被内容扫描计为忽略，否则非内容文件（含命中正则的）也会误减。
-	 */
-	static int adjustIgnoredCountAfterRemoval(
-			boolean removedFromCache, boolean wasIgnored, int ignoredCount) {
-		if (removedFromCache || !wasIgnored || ignoredCount <= 0) {
-			return ignoredCount;
-		}
-		return ignoredCount - 1;
-	}
-
-	/**
-	 * 当初是否会被 iterateContent 计为忽略：命中忽略规则，且在 content root 内、不在 excluded 内。
-	 * 已删除文件的 isInContent 不可用，只做快照路径前缀比较。
-	 */
-	private boolean wasScannedAsIgnored(@NotNull VirtualFile file) {
-		if (!shouldIgnoreFile(file)) {
-			return false;
-		}
-		String path = normalizePathSeparators(file.getPath());
-		return isPathUnderRoots(path, contentRoots) && !isPathUnderRoots(path, excludedRoots);
 	}
 
 	private static boolean isPathUnderRoots(@NotNull String path, @NotNull List<String> roots) {
@@ -4624,18 +4391,13 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 			logger.warn(String.format("project[%s]: Error while cleaning up ThreadLocal variables", project.getName()), e);
 		}
 
-		// 2. 取消未完成的重建请求
+		// 2. 先禁止 VFS 等入口继续排队，再取消未完成的重建请求。
 		try {
-			reloadAlarm.cancelAllRequests();
 			List<CompletableFuture<Void>> futuresToCancel;
 			List<CompletableFuture<Void>> waitersToCancel;
 			synchronized (reloadLock) {
-				futuresToCancel = new ArrayList<>(pendingReloadFutures);
-				pendingReloadFutures.clear();
-				pendingProgressCallbacks.clear();
-				pendingReloadReasons.clear();
-				pendingImmediateReload = false;
-				reloadInProgress = false;
+				filterDisposed = true;
+				futuresToCancel = drainPendingReloadsLocked();
 				waitersToCancel = drainCacheReadyWaitersLocked();
 			}
 			CancellationException exception = new CancellationException("AwesomeLinkFilter disposed");
@@ -4643,6 +4405,7 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 			completeWaiters(waitersToCancel, exception);
 			reloadProgressListeners.clear();
 			latestReloadProgress = null;
+			reloadAlarm.cancelAllRequests();
 		} catch (Exception e) {
 			ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);
 			logger.warn(String.format("project[%s]: Error while canceling reload requests", project.getName()), e);
@@ -4651,14 +4414,8 @@ public class AwesomeLinkFilter implements Filter, DumbAware, Disposable, Awesome
 		// 3. 清理缓存，释放内存
 		cacheWriteLock.lock();
 		try {
-			filterDisposed = true;
-			unabsorbedAdds.clear();
-			unabsorbedDeletes.clear();
-			fileCache.clear();
-			fileBaseCache.clear();
-			packageRootsSnapshot = null;
-			invalidateTruncatedPathDiskCacheLocked();
-			cacheInitialized = false;
+			clearPublishedCacheLocked();
+			lastReloadFailure = null;
 			logger.info(String.format("project[%s]: File cache cleared in dispose()", project.getName()));
 		} catch (Exception e) {
 			ExceptionHandling.rethrowIfExceptionMustNotBeLogged(e);

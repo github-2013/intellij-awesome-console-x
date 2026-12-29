@@ -40,10 +40,15 @@ public interface AwesomeConsoleConfigListener {
 		/** 忽略模式变更（包括启用/禁用和正则表达式变更） */
 		IGNORE_PATTERN_CHANGED,
 		
-		/** 文件类型过滤变更（包括启用/禁用和文件类型列表变更） */
+		/** 非文本文件的打开方式变更，不影响索引内容 */
 		FILE_TYPES_CHANGED,
 		
 		/** 其他配置变更（不需要重建缓存） */
-		OTHER_CHANGED
+		OTHER_CHANGED;
+
+		/** 设置页和项目过滤器使用同一判断，避免只改打开方式也创建或重建索引。 */
+		public boolean requiresIndexRebuild() {
+			return this == SEARCH_FILES_CHANGED || this == SEARCH_CLASSES_CHANGED || this == IGNORE_PATTERN_CHANGED;
+		}
 	}
 }

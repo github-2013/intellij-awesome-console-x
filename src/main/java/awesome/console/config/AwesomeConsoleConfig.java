@@ -7,6 +7,7 @@ import com.intellij.openapi.options.ConfigurationException;
 import com.intellij.openapi.util.text.StringUtil;
 import com.intellij.openapi.application.ApplicationManager;
 import java.util.Objects;
+import java.util.Set;
 import org.jetbrains.annotations.Nls;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -197,7 +198,8 @@ public class AwesomeConsoleConfig implements Configurable {
 		}
 
 		// 检测配置变更，用于决定是否需要通知监听器
-		AwesomeConsoleConfigListener.ConfigChangeType changeType = detectConfigChanges(useIgnorePattern, ignorePatternText);
+		Set<String> fileTypes = AwesomeConsoleStorage.parseFileTypes(form.fileTypesTextField.getText());
+		AwesomeConsoleConfigListener.ConfigChangeType changeType = detectConfigChanges(useIgnorePattern, ignorePatternText, fileTypes);
 
 		storage.LIMIT_LINE_LENGTH = form.limitLineMatchingByCheckBox.isSelected();
 		storage.LINE_MAX_LENGTH = maxLength;
@@ -218,7 +220,7 @@ public class AwesomeConsoleConfig implements Configurable {
 		storage.fixChooseTargetFile = form.fixChooseTargetFileCheckBox.isSelected();
 
 		storage.useFileTypes = form.fileTypesCheckBox.isSelected();
-		storage.setFileTypes(form.fileTypesTextField.getText().trim());
+		storage.applyFileTypes(fileTypes);
 		form.fileTypesTextField.setText(storage.getFileTypes());
 
 		storage.resolveSymlink = form.resolveSymlinkCheckBox.isSelected();
@@ -232,7 +234,7 @@ public class AwesomeConsoleConfig implements Configurable {
 		// 发布配置变更事件（包括需要重建缓存的变更和其他配置变更）
 		if (changeType != null) {
 			notifyConfigChanged(changeType);
-			if (changeType != AwesomeConsoleConfigListener.ConfigChangeType.OTHER_CHANGED) {
+			if (changeType.requiresIndexRebuild()) {
 				form.updateIndexStatus();
 			}
 		}
@@ -243,9 +245,11 @@ public class AwesomeConsoleConfig implements Configurable {
 	 * 
 	 * @param useIgnorePattern 新的忽略模式启用状态
 	 * @param ignorePatternText 新的忽略模式正则表达式
+	 * @param newFileTypes 规范化后的文件类型集合
 	 * @return 配置变更类型，如果没有任何变更则返回null
 	 */
-	private AwesomeConsoleConfigListener.ConfigChangeType detectConfigChanges(boolean useIgnorePattern, String ignorePatternText) {
+	private AwesomeConsoleConfigListener.ConfigChangeType detectConfigChanges(
+			boolean useIgnorePattern, String ignorePatternText, Set<String> newFileTypes) {
 		// 1. 文件搜索功能变更（开启或关闭都需要重建，因为关闭时需要清理缓存）
 		if (storage.searchFiles != form.searchForFilesCheckBox.isSelected()) {
 			logger.debug(String.format("Config change detected: searchFiles %b -> %b", 
@@ -270,9 +274,8 @@ public class AwesomeConsoleConfig implements Configurable {
 		}
 
 		// 4. 文件类型过滤变更（启用状态变化或文件类型列表变化）
-		String newFileTypes = form.fileTypesTextField.getText().trim();
 		if (storage.useFileTypes != form.fileTypesCheckBox.isSelected() ||
-				!Objects.equals(storage.getFileTypes(), newFileTypes)) {
+				!storage.fileTypeSet.equals(newFileTypes)) {
 			logger.debug(String.format("Config change detected: fileTypes enabled=%b, types='%s' -> enabled=%b, types='%s'",
 					storage.useFileTypes, storage.getFileTypes(),
 					form.fileTypesCheckBox.isSelected(), newFileTypes));
@@ -308,7 +311,7 @@ public class AwesomeConsoleConfig implements Configurable {
 	 * @param changeType 配置变更类型
 	 * 
 	 * 注意：使用 ApplicationManager 而非项目级别的 MessageBus，
-	 * 因为配置是全局的（存储在 awesomeconsole.xml 中），需要通知所有打开的项目
+	 * 因为配置是全局的（存储在 awesomeconsolex.xml 中），需要通知所有打开的项目
 	 */
 	private void notifyConfigChanged(AwesomeConsoleConfigListener.ConfigChangeType changeType) {
 		ApplicationManager.getApplication()

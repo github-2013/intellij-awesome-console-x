@@ -15,6 +15,7 @@ import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.util.PathUtil;
 import java.awt.Color;
 import java.util.List;
+import java.util.Locale;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.VisibleForTesting;
@@ -71,7 +72,7 @@ public class HyperlinkUtils {
         try {
             // 修复IDE和外部程序同时打开某些非文本文件的问题
             final String ext = PathUtil.getFileExtension(filePath);
-            if (null != ext && config.useFileTypes && config.fileTypeSet.contains(ext.toLowerCase())) {
+            if (null != ext && config.useFileTypes && config.fileTypeSet.contains(ext.toLowerCase(Locale.ROOT))) {
                 VirtualFile virtualFile = FileUtils.findFileByPath(filePath);
                 if (null != virtualFile) {
                     return buildMultipleFilesHyperlinkInfo(project, List.of(virtualFile), row, col, false);

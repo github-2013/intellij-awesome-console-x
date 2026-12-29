@@ -7,6 +7,7 @@ import static awesome.console.IntegrationTest.TEST_DIR_WINDOWS2;
 import static awesome.console.IntegrationTest.getFileProtocols;
 import static awesome.console.IntegrationTest.getJarFileProtocols;
 import static awesome.console.IntegrationTest.parseTemplate;
+import static awesome.console.util.StorageFailureFixture.storageFailure;
 
 import awesome.console.config.AwesomeConsoleConfigListener;
 import awesome.console.config.AwesomeConsoleDefaults;
@@ -30,6 +31,7 @@ import com.intellij.testFramework.fixtures.BasePlatformTestCase;
 import com.intellij.util.xmlb.XmlSerializerUtil;
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -37,8 +39,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -85,6 +89,118 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 		
 		// 创建过滤器实例
 		filter = new AwesomeLinkFilter(getProject());
+	}
+
+	public void testSplitLineUsesPositiveLimitAndKeepsFinalCharacter() {
+		AwesomeConsoleStorage storage = AwesomeConsoleStorage.getInstance();
+		try {
+			storage.LIMIT_LINE_LENGTH = true;
+			storage.SPLIT_ON_LIMIT = true;
+			storage.LINE_MAX_LENGTH = 2;
+			assertEquals(List.of("a ", "b ", "c"), filter.splitLine("a b c"));
+			String chunk = "x".repeat(AwesomeConsoleDefaults.DEFAULT_LINE_MAX_LENGTH - 1) + " ";
+			storage.LINE_MAX_LENGTH = 0;
+			assertEquals(List.of(chunk, "y"), filter.splitLine(chunk + "y"));
+			storage.LINE_MAX_LENGTH = -1;
+			storage.SPLIT_ON_LIMIT = false;
+			assertEquals(List.of(chunk), filter.splitLine(chunk + "y"));
+		} finally {
+			storage.loadState(new AwesomeConsoleStorage());
+		}
+	}
+
+	public void testUrlAcrossChunksKeepsFullRange() {
+		AwesomeConsoleStorage storage = AwesomeConsoleStorage.getInstance();
+		try {
+			storage.LIMIT_LINE_LENGTH = true;
+			storage.SPLIT_ON_LIMIT = true;
+			storage.LINE_MAX_LENGTH = "Visit https://example.com/4".length();
+			assertSingleUrlHighlight("Visit https://example.com/42", "https://example.com/42");
+			// 第二块内的颜色码不能改变整行高亮位置。
+			String coloredUrl = "https://example.com/\u001b[32m42";
+			assertSingleUrlHighlight(" ".repeat(storage.LINE_MAX_LENGTH) + "\u001b[31m" + coloredUrl + "\u001b[0m", coloredUrl);
+			String longUrl = "https://example.com/" + "x".repeat(16384);
+			assertSingleUrlHighlight("Visit " + longUrl + ")".repeat(4096) + " now", longUrl);
+		} finally {
+			storage.loadState(new AwesomeConsoleStorage());
+		}
+	}
+
+	public void testUrlAtTruncationLimitRequiresRealBoundary() {
+		AwesomeConsoleStorage storage = AwesomeConsoleStorage.getInstance();
+		String prefix = "Visit https://example.com/4";
+		try {
+			storage.LIMIT_LINE_LENGTH = true;
+			storage.SPLIT_ON_LIMIT = false;
+			storage.LINE_MAX_LENGTH = prefix.length();
+			// 同一前缀后接空格时 URL 已结束，后接数字时仍是地址的一部分。
+			assertSingleUrlHighlight(prefix + " next", "https://example.com/4");
+			assertApplyFilterHasNoLinks(prefix + "2");
+			assertApplyFilterHasNoLinks(prefix + "\u001b[32m2");
+			storage.LINE_MAX_LENGTH = prefix.length() + 3;
+			assertApplyFilterHasNoLinks(prefix + "\u001b[32m2");
+			assertSingleUrlHighlight("https://a.org/1 https://example.com/42", "https://a.org/1");
+			assertSingleUrlHighlight("{\"url\":\"https://a.org/1\",\"more\":true}", "https://a.org/1");
+			String quoted = "Visit 'https://example.com/docs'";
+			for (int limit : new int[]{quoted.length() - 1, quoted.length()}) {
+				storage.LINE_MAX_LENGTH = limit;
+				assertSingleUrlHighlight(quoted + ".", "https://example.com/docs");
+			}
+		} finally {
+			storage.loadState(new AwesomeConsoleStorage());
+		}
+	}
+
+	public void testWebUrlOwnsFileLikeQueryAcrossChunks() throws Exception {
+		Path base = Path.of(getProject().getBasePath());
+		boolean createBase = Files.notExists(base);
+		Path file = Files.createTempFile(Files.createDirectories(base), "query-", ".json");
+		AwesomeConsoleStorage storage = AwesomeConsoleStorage.getInstance();
+		String name = file.getFileName().toString();
+		String url = "https://a.org/?" + name;
+		String line = " ".repeat(17) + url;
+		try {
+			assertSingleHyperlinkEndsWith(filter.extractFileLinksFromLine(name, 0), name);
+			assertSingleUrlHighlight(line, url);
+			storage.SPLIT_ON_LIMIT = true;
+			storage.LINE_MAX_LENGTH = url.length() + 1;
+			assertSingleUrlHighlight(line, url);
+			storage.setIgnorePatternText("^https://a\\.org/");
+			assertApplyFilterHasNoLinks(line);
+			storage.searchUrls = false;
+			assertApplyFilterHasNoLinks(line);
+			assertSingleHyperlinkEndsWith(filter.applyFilter(name, name.length()).getResultItems(), name);
+		} finally {
+			storage.loadState(new AwesomeConsoleStorage());
+			Files.deleteIfExists(file);
+			if (createBase) Files.deleteIfExists(base);
+		}
+	}
+
+	public void testLongUrlIgnoreBudgetDoesNotAffectFollowingLinks() {
+		AwesomeConsoleStorage storage = AwesomeConsoleStorage.getInstance();
+		try {
+			storage.SPLIT_ON_LIMIT = true;
+			storage.LINE_MAX_LENGTH = 128;
+			String url = "https://a.org/" + "1".repeat(16384);
+			storage.setIgnorePatternText(".*localhost");
+			// 不依赖机器计时，预算耗尽只放弃当前候选。
+			assertSingleUrlHighlight(url + " https://b.org/ok", "https://b.org/ok");
+			storage.setIgnorePatternText("localhost");
+			assertSingleUrlHighlight(url, url);
+			assertApplyFilterHasNoLinks(url + "localhost");
+		} finally {
+			storage.loadState(new AwesomeConsoleStorage());
+		}
+	}
+
+	private void assertSingleUrlHighlight(String line, String url) {
+		Filter.Result result = filter.applyFilter(line, line.length());
+		assertNotNull(result);
+		List<Filter.ResultItem> links = result.getResultItems();
+		assertEquals(1, links.size());
+		assertTrue(links.get(0).getHyperlinkInfo() instanceof OpenUrlHyperlinkInfo);
+		assertHyperlinkRange(links.get(0), line, url);
 	}
 
 	/**
@@ -1842,6 +1958,7 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 	 * git --stat 截断 + rename 花括号：展开新路径后应仍能按磁盘后缀解析。
 	 */
 	public void testGitPullRenameTruncatedPathResolvesFromDisk() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
 		String basePath = getProject().getBasePath();
 		Assert.assertNotNull("Test project base path should exist", basePath);
 
@@ -2551,6 +2668,7 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 	 *（如 .../serviceController/.../installedSize.test.ts）两种 git --stat 形态。
 	 */
 	public void testGitDiffStatTruncatedPathResolvesFromDisk() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
 		String basePath = getProject().getBasePath();
 		Assert.assertNotNull("Test project base path should exist", basePath);
 
@@ -3258,6 +3376,29 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 		}
 	}
 
+	public void testNewSuffixCannotAssumeOldDirectoryListIsComplete() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
+		Path base = Path.of(getProject().getBasePath());
+		Path first = base.resolve("pair-old/shared-pages/item.ts");
+		Path second = base.resolve("pair-new/shared-pages/item.ts");
+		try {
+			Files.createDirectories(first.getParent());
+			Files.writeString(first, "one");
+			assertTrue(filter.searchProjectDiskForSuffix("shared-pages/seed.ts").complete());
+			// IDE 尚未感知外部新增的同名目录，旧目录有命中也不能认定为唯一。
+			Files.createDirectories(second.getParent());
+			Files.writeString(second, "two");
+			List<Filter.ResultItem> links = filter.extractFileLinksFromLine(" .../shared-pages/item.ts | 2", 0);
+			assertEquals(1, links.size());
+			assertTrue(links.get(0).getHyperlinkInfo() instanceof PathListHyperlinkInfo);
+			assertEquals(Set.of(first.toString(), second.toString()),
+					Set.copyOf(((PathListHyperlinkInfo) links.get(0).getHyperlinkInfo()).getAbsolutePaths()));
+		} finally {
+			deleteDiskFixtureFile(first);
+			deleteDiskFixtureFile(second);
+		}
+	}
+
 	/** 清理磁盘夹具的空目录，避免共享项目根下的 app 等名称污染后续测试。 */
 	private void deleteDiskFixtureFile(Path file) {
 		Path base = Path.of(getProject().getBasePath());
@@ -3301,6 +3442,7 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 	 * 只落盘、不进 fileCache 的 git --stat 截断双命中，也不得静默单链。
 	 */
 	public void testGitDiffStatTruncatedPathDiskOnlyDoesNotSilentLink() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
 		String basePath = getProject().getBasePath();
 		Assert.assertNotNull("测试项目 basePath 应存在", basePath);
 		Path moduleA = Path.of(basePath, "r31-a/pages/r31/hit.ts");
@@ -3333,6 +3475,7 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 	 * 仅落盘、尚未进 VFS 的双命中必须建成路径级 chooser，不得因读锁兑 VFS 失败整段放弃。
 	 */
 	public void testDiskOnlyPairBuildsPathChooserAfterVfsRefresh() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
 		String basePath = getProject().getBasePath();
 		Assert.assertNotNull("Test project base path should exist", basePath);
 		Path moduleA = Path.of(basePath, "r03-a/pages/r03/hit.ts");
@@ -3370,6 +3513,7 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 	 * 磁盘搜索触达命中上限时匹配集未闭合：不得写入「唯一」单链，也不得弹残缺 chooser。
 	 */
 	public void testGitDiffStatTruncatedPathDoesNotLinkWhenDiskSearchHitsCap() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
 		String basePath = getProject().getBasePath();
 		Assert.assertNotNull("Test project base path should exist", basePath);
 
@@ -3414,6 +3558,7 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 	 * 闭合的双命中磁盘搜索必须报告 complete 且不少于 2 条路径。
 	 */
 	public void testSearchProjectDiskForSuffixReportsCompletePair() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
 		String basePath = getProject().getBasePath();
 		Assert.assertNotNull("Test project base path should exist", basePath);
 
@@ -3434,38 +3579,26 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 		}
 	}
 
-	/**
-	 * 目录 create 必须让 firstDir 枚举失效；knownDirs 0 命中不得当成闭合「没有」。
-	 */
-	public void testDirectoryCreateInvalidatesFirstDirLocationsCache() throws Exception {
+	/** 未收到 VFS 事件时，过期的单命中也必须重新检查是否出现了同名文件。 */
+	public void testExpiredSingleHitDetectsNewDiskHomonym() throws Exception {
 		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
-		waitForReloadsToQuiesce(500, 5000);
-
-		String basePath = getProject().getBasePath();
-		Assert.assertNotNull(basePath);
-		Path seed = Path.of(basePath, "r01-seed/pages/seed.ts");
-		Path late = Path.of(basePath, "r01-mod/pages/r01/a.ts");
-		Files.createDirectories(seed.getParent());
-		Files.writeString(seed, "export const seed = 1;\n");
+		String suffix = "pages/r01/a.ts";
+		String line = " .../" + suffix + " | 2";
+		Path first = Path.of(getProject().getBasePath(), "r01-seed", suffix);
+		Path late = Path.of(getProject().getBasePath(), "r01-mod", suffix);
 		try {
-			AwesomeLinkFilter.DiskSearchResult seeded = filter.searchProjectDiskForSuffix("pages/seed.ts");
-			Assert.assertFalse("种子文件应能被磁盘搜索找到，status=" + seeded.status(),
-					seeded.paths().isEmpty());
-
-			AwesomeLinkFilter.DiskSearchResult missing = filter.searchProjectDiskForSuffix("pages/r01/a.ts");
-			Assert.assertTrue("新目录出现前不应命中 pages/r01/a.ts，status=" + missing.status(),
-					missing.paths().isEmpty());
-
+			Files.createDirectories(first.getParent());
+			Files.writeString(first, "one");
+			assertSingleHyperlinkEndsWith(filter.extractFileLinksFromLine(line, 0), "r01-seed/" + suffix);
 			Files.createDirectories(late.getParent());
-			Files.writeString(late, "export const a = 1;\n");
-
-			AwesomeLinkFilter.DiskSearchResult second = filter.searchProjectDiskForSuffix("pages/r01/a.ts");
-			Assert.assertFalse("knownDirs 0 命中必须回退 walk 才能找到新 pages 树，status="
-							+ second.status(),
-					second.paths().isEmpty());
+			Files.writeString(late, "two");
+			expireDiskMemoForTest(suffix);
+			List<Filter.ResultItem> links = filter.extractFileLinksFromLine(line, 0);
+			assertEquals(1, links.size());
+			assertTrue(links.get(0).getHyperlinkInfo() instanceof PathListHyperlinkInfo);
 		} finally {
-			Files.deleteIfExists(seed);
-			Files.deleteIfExists(late);
+			deleteDiskFixtureFile(first);
+			deleteDiskFixtureFile(late);
 		}
 	}
 
@@ -3584,6 +3717,7 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 	 * 纯文件名截断路径无法 walk 子树，空结果不得当成「证明没有」写入负缓存。
 	 */
 	public void testFilenameOnlyTruncatedPathIsUnscannableAndNotMemoized() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
 		AwesomeLinkFilter.DiskSearchResult result = filter.searchProjectDiskForSuffix("installedSize.ts");
 		Assert.assertEquals(AwesomeLinkFilter.DiskSearchStatus.UNSCANNABLE, result.status());
 		filter.extractFileLinksFromLine(" .../installedSize.ts | 2", 0);
@@ -3597,6 +3731,7 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 	 * 后缀第一段落在 walk 剪枝目录上：不可搜索，不得负缓存。
 	 */
 	public void testSkipDirFirstSegmentIsUnscannableAndNotMemoized() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
 		AwesomeLinkFilter.DiskSearchResult result = filter.searchProjectDiskForSuffix("node_modules/pkg/index.ts");
 		Assert.assertEquals(AwesomeLinkFilter.DiskSearchStatus.UNSCANNABLE, result.status());
 		filter.extractFileLinksFromLine(" .../node_modules/pkg/index.ts | 2", 0);
@@ -3604,6 +3739,202 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 				"SKIP_DIRS first segment must not be stored as proven-absent",
 				filter.isTruncatedPathDiskCached("node_modules/pkg/index.ts")
 		);
+	}
+
+	/** 没有完整的根快照时不能扫盘，后续重建失败则继续使用最后一份完整快照。 */
+	public void testDiskSearchRequiresPublishedRootSnapshot() throws Exception {
+		String suffix = "scope-pages/Visible.ts";
+		String line = " .../" + suffix + " | 2";
+		Path hit = Path.of(getProject().getBasePath(), "scope-module", suffix);
+		Files.createDirectories(hit.getParent());
+		Files.writeString(hit, "export {};\n");
+		CountDownLatch collecting = new CountDownLatch(1);
+		CompletableFuture<Void> release = new CompletableFuture<>();
+		AtomicInteger failAt = new AtomicInteger(1);
+		UncheckedIOException failure = storageFailure("disk search roots");
+		AwesomeLinkFilter live = new AwesomeLinkFilter(getProject()) {
+			@Override
+			List<String> collectRootPaths(Stream<VirtualFile> roots) {
+				if (failAt.get() > 0 && failAt.decrementAndGet() == 0) {
+					collecting.countDown();
+					release.orTimeout(10, TimeUnit.SECONDS).join();
+					throw failure;
+				}
+				return super.collectRootPaths(roots);
+			}
+		};
+		try {
+			assertTrue(collecting.await(10, TimeUnit.SECONDS));
+			CompletableFuture<Void> initial = live.whenCacheReady();
+			assertTrue(live.extractFileLinksFromLine(line, 0).isEmpty());
+			assertFalse(live.isTruncatedPathDiskCached(suffix));
+			release.complete(null);
+			ExecutionException first = Assert.assertThrows(ExecutionException.class,
+					() -> initial.get(10, TimeUnit.SECONDS));
+			assertSame(failure, first.getCause());
+			assertEquals(AwesomeLinkFilter.DiskSearchStatus.UNSCANNABLE, live.searchProjectDiskForSuffix(suffix).status());
+			assertTrue(live.extractFileLinksFromLine(line, 0).isEmpty());
+			assertFalse(live.isTruncatedPathDiskCached(suffix));
+
+			live.scheduleReloadAsync("publish roots", null, true).get(10, TimeUnit.SECONDS);
+			assertTrue(live.searchProjectDiskForSuffix(suffix).canLink());
+			// 本轮排除根已读完，但内容根收集失败，不能丢失上一轮可用的查找边界。
+			failAt.set(2);
+			CompletableFuture<Void> reload = live.scheduleReloadAsync("incomplete content roots", null, true);
+			ExecutionException next = Assert.assertThrows(ExecutionException.class,
+					() -> reload.get(10, TimeUnit.SECONDS));
+			assertSame(failure, next.getCause());
+			assertTrue(live.searchProjectDiskForSuffix(suffix).canLink());
+			assertSingleHyperlinkEndsWith(live.extractFileLinksFromLine(line, 0), "scope-module/" + suffix);
+		} finally {
+			release.complete(null);
+			Disposer.dispose(live);
+			deleteDiskFixtureFile(hit);
+		}
+	}
+
+	/** 外部内容根移除后立即失效，旧轮换表和新轮失败都不能恢复它。 */
+	public void testRemovedContentRootCannotResurfaceAfterFailedDiskSearchReload() throws Exception {
+		// 保证移除外部根后，下一轮仍会遍历到文件并触发注入的故障。
+		myFixture.addFileToProject("scope-anchor.ts", "export {};\n");
+		Path base = Path.of(getProject().getBasePath());
+		boolean createBase = Files.notExists(base);
+		Files.createDirectories(base);
+		String suffix = "removed-pages/Outside.ts";
+		String line = " .../" + suffix + " | 2";
+		CompletableFuture<Void> atSwap = new CompletableFuture<>();
+		CompletableFuture<Void> release = new CompletableFuture<>();
+		Path external = Files.createTempDirectory("removed-content");
+		Path hit = external.resolve(suffix);
+		Path indexed = hit.resolveSibling("IndexedOutside.ts");
+		String indexedPath = ".../removed-pages/IndexedOutside.ts";
+		try {
+			com.intellij.openapi.vfs.newvfs.impl.VfsRootAccess.allowRootAccess(getTestRootDisposable(), external.toString());
+			Files.createDirectory(hit.getParent());
+			Files.writeString(indexed, "export {};\n");
+			assertNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(indexed));
+			VirtualFile root = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(external);
+			assertNotNull(root);
+			CompletableFuture<Void> running;
+			CompletableFuture<Void> ready;
+			WriteAction.runAndWait(() -> com.intellij.testFramework.PsiTestUtil.addContentRoot(getModule(), root));
+			try {
+				filter.scheduleReloadAsync("publish external root", null, true).get(10, TimeUnit.SECONDS);
+				filter.whenCacheReady().get(10, TimeUnit.SECONDS);
+				assertFalse(filter.resolveCachedFilesForPath(indexedPath).isEmpty());
+				filter.beforeCacheSwapHook = () -> {
+					atSwap.complete(null);
+					release.orTimeout(10, TimeUnit.SECONDS).join();
+				};
+				running = filter.scheduleReloadAsync("snapshot with external root", null, true);
+				atSwap.get(10, TimeUnit.SECONDS);
+				ready = filter.whenCacheReady();
+				// 两轮索引都已采集完毕，再写入第二个文件，确保它只走磁盘回退。
+				Files.writeString(hit, "export {};\n");
+				assertSingleHyperlinkEndsWith(filter.extractFileLinksFromLine(line, 0), suffix);
+				assertTrue(filter.isTruncatedPathDiskCached(suffix));
+			} finally {
+				WriteAction.runAndWait(() -> com.intellij.testFramework.PsiTestUtil.removeContentEntry(getModule(), root));
+			}
+
+			assertTrue("移除后不得复用旧后缀缓存", filter.extractFileLinksFromLine(line, 0).isEmpty());
+			assertTrue("重建期间不得搜索旧根", filter.searchProjectDiskForSuffix(suffix).paths().isEmpty());
+			assertTrue("重建期间不得链接旧索引候选", filter.resolveCachedFilesForPath(indexedPath).isEmpty());
+			UncheckedIOException failure = storageFailure("reload after root removal");
+			filter.reloadSnapshotExclusion = file -> { throw failure; };
+			// 只由根变更触发新轮；旧轮的请求和就绪等待者都应拿到新轮结果。
+			release.complete(null);
+			for (CompletableFuture<Void> request : List.of(running, ready)) {
+				ExecutionException thrown = Assert.assertThrows(ExecutionException.class,
+						() -> request.get(10, TimeUnit.SECONDS));
+				assertSame(failure, thrown.getCause());
+			}
+			assertTrue("旧轮不得重新发布已移除的根", filter.searchProjectDiskForSuffix(suffix).paths().isEmpty());
+			assertTrue("旧轮不得重新发布旧索引候选", filter.resolveCachedFilesForPath(indexedPath).isEmpty());
+			assertTrue("新轮失败后不得链接旧根", filter.extractFileLinksFromLine(line, 0).isEmpty());
+		} finally {
+			filter.beforeCacheSwapHook = null;
+			filter.reloadSnapshotExclusion = null;
+			release.complete(null);
+			Files.deleteIfExists(indexed);
+			deleteCreatedPathTree(hit, hit.getParent(), external);
+			if (createBase) Files.deleteIfExists(base);
+		}
+	}
+
+	/** 排除目录在拼接的剩余路径内时，直接拼根、遍历和后缀缓存都不能绕过它。 */
+	public void testDiskSearchChecksExcludedDescendantsOnAllLookupPaths() throws Exception {
+		Path base = Path.of(getProject().getBasePath());
+		Path module = base.resolve("disk-scope");
+		Path hidden = module.resolve("nested/scope-src/private/Secret.ts");
+		Path visible = base.resolve("disk-allowed/scope-src/private/Secret.ts");
+		Path alias = hidden.getParent().resolveSibling("alias");
+		Files.createDirectories(hidden.getParent());
+		VirtualFile root = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(module);
+		VirtualFile excluded = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(hidden.getParent());
+		assertNotNull(root);
+		assertNotNull(excluded);
+		WriteAction.runAndWait(() -> {
+			com.intellij.testFramework.PsiTestUtil.addContentRoot(getModule(), root);
+			com.intellij.testFramework.PsiTestUtil.addExcludedRoot(getModule(), excluded);
+		});
+		try {
+			filter.scheduleReloadAsync("disk exclusions", null, true).get(10, TimeUnit.SECONDS);
+			Files.createDirectories(visible.getParent());
+			Files.writeString(visible, "visible\n");
+			Files.writeString(hidden, "excluded\n");
+			Files.createSymbolicLink(alias, hidden.getParent());
+			AwesomeLinkFilter.DiskSearchResult direct = filter.searchProjectDiskForSuffix("nested/scope-src/private/Secret.ts");
+			assertTrue(direct.complete());
+			assertTrue(direct.paths().isEmpty());
+			assertTrue(filter.searchProjectDiskForSuffix("nested/scope-src/alias/Secret.ts").paths().isEmpty());
+			String suffix = "scope-src/private/Secret.ts";
+			AwesomeLinkFilter.DiskSearchResult cold = filter.searchProjectDiskForSuffix(suffix);
+			assertTrue(cold.complete());
+			assertEquals(List.of(visible.toString()), cold.paths());
+			String line = " .../" + suffix + " | 2";
+			assertSingleHyperlinkEndsWith(filter.extractFileLinksFromLine(line, 0), "disk-allowed/" + suffix);
+			filter.forceNullDirectoryListing = dir -> true;
+			assertSingleHyperlinkEndsWith(filter.extractFileLinksFromLine(line, 0), "disk-allowed/" + suffix);
+		} finally {
+			filter.forceNullDirectoryListing = null;
+			Files.deleteIfExists(alias);
+			WriteAction.runAndWait(() -> {
+				com.intellij.testFramework.PsiTestUtil.removeExcludedRoot(getModule(), excluded);
+				com.intellij.testFramework.PsiTestUtil.removeContentEntry(getModule(), root);
+			});
+			deleteDiskFixtureFile(hidden);
+			deleteDiskFixtureFile(visible);
+		}
+	}
+
+	/** 嵌套内容根先作为子目录被访问，列举失败仍不能把项目根的直接命中视为唯一。 */
+	public void testUnreadableNestedContentRootPreventsClosedDiskSearch() throws Exception {
+		Path base = Path.of(getProject().getBasePath());
+		Path nested = Files.createDirectories(base.resolve("disk-unreadable-root"));
+		VirtualFile root = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(nested);
+		assertNotNull(root);
+		String suffix = "disk-direct/Only.ts";
+		Path hit = base.resolve(suffix);
+		WriteAction.runAndWait(() -> com.intellij.testFramework.PsiTestUtil.addContentRoot(getModule(), root));
+		try {
+			filter.scheduleReloadAsync("nested disk root", null, true).get(10, TimeUnit.SECONDS);
+			Files.createDirectories(hit.getParent());
+			Files.writeString(hit, "export {};\n");
+			filter.forceNullDirectoryListing = dir -> dir.toPath().equals(nested);
+			AwesomeLinkFilter.DiskSearchResult partial = filter.searchProjectDiskForSuffix(suffix);
+			assertEquals(AwesomeLinkFilter.DiskSearchStatus.WALK_FAILED, partial.status());
+			assertEquals(List.of(hit.toString()), partial.paths());
+			assertFalse(partial.canLink());
+			assertTrue(filter.extractFileLinksFromLine(" .../" + suffix + " | 2", 0).isEmpty());
+			filter.forceNullDirectoryListing = null;
+			assertTrue(filter.searchProjectDiskForSuffix(suffix).canLink());
+		} finally {
+			filter.forceNullDirectoryListing = null;
+			WriteAction.runAndWait(() -> com.intellij.testFramework.PsiTestUtil.removeContentEntry(getModule(), root));
+			deleteDiskFixtureFile(hit);
+			Files.deleteIfExists(nested);
+		}
 	}
 
 	/**
@@ -3653,6 +3984,7 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 	 * 搜索根本身列举失败仍保持失败语义。
 	 */
 	public void testUnreadableSiblingDoesNotPoisonUniqueDiskHit() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
 		String basePath = getProject().getBasePath();
 		Assert.assertNotNull("Test project base path should exist", basePath);
 		Path hit = Path.of(basePath, "r10-keep/pages/r10/hit.ts");
@@ -3695,10 +4027,42 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 		}
 	}
 
+	public void testExplicitSymlinkContentRootAllowsDiskFallback() throws Exception {
+		Path base = Path.of(getProject().getBasePath());
+		Path external = Files.createTempDirectory("linked-content");
+		Path link = base.resolve("linked-module");
+		Path local = base.resolve("regular-src/Local.ts");
+		Path target = external.resolve("linked-src/Target.ts");
+		try {
+			Files.createSymbolicLink(link, external);
+			VirtualFile root = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(link);
+			assertNotNull(root);
+			WriteAction.runAndWait(() -> com.intellij.testFramework.PsiTestUtil.addContentRoot(getModule(), root));
+			try {
+				filter.scheduleReloadAsync("linked root", null, true).get(10, TimeUnit.SECONDS);
+				Files.createDirectories(local.getParent());
+				Files.createDirectories(target.getParent());
+				Files.writeString(local, "local");
+				Files.writeString(target, "linked");
+				assertTrue("显式链接根不应影响普通根", filter.searchProjectDiskForSuffix("regular-src/Local.ts").canLink());
+				assertTrue("显式配置的链接根应参与查找", filter.searchProjectDiskForSuffix("linked-src/Target.ts").canLink());
+			} finally {
+				WriteAction.runAndWait(() -> com.intellij.testFramework.PsiTestUtil.removeContentEntry(getModule(), root));
+			}
+		} finally {
+			Files.deleteIfExists(link);
+			deleteDiskFixtureFile(local);
+			Files.deleteIfExists(target);
+			Files.deleteIfExists(target.getParent());
+			Files.deleteIfExists(external);
+		}
+	}
+
 	/**
 	 * 磁盘 walk 不得跟随目录 symlink 走出搜索根。
 	 */
 	public void testDiskSearchDoesNotFollowDirectorySymlinkOutsideRoots() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
 		String basePath = getProject().getBasePath();
 		Assert.assertNotNull("Test project base path should exist", basePath);
 		Path external = Files.createTempDirectory("r09-external");
@@ -3710,6 +4074,8 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 		Files.deleteIfExists(link);
 		Files.createSymbolicLink(link, external.toAbsolutePath());
 		try {
+			Assert.assertTrue("直接拼接也不能经目录链接跳到根外",
+					filter.searchProjectDiskForSuffix("r09-link/pages/leak.ts").paths().isEmpty());
 			AwesomeLinkFilter.DiskSearchResult result =
 					filter.searchProjectDiskForSuffix("pages/leak.ts");
 			Path externalReal = external.toRealPath();
@@ -3753,6 +4119,7 @@ public class AwesomeLinkFilterTest extends BasePlatformTestCase {
 	 * K 仍按未过滤的 EXHAUSTED_MANY 存储。
 	 */
 	public void testIgnoreFilterOnExhaustedPairStillSingleLinks() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
 		String basePath = getProject().getBasePath();
 		Assert.assertNotNull("Test project base path should exist", basePath);
 		Path keep = Path.of(basePath, "keep/pages/ignore-pair/x.ts");
@@ -4537,6 +4904,44 @@ List<URLLinkMatch> matches = filter.detectURLs(line);
 		Assert.assertEquals(String.format("Expected filter to detect \"%s\" link in \"%s\"", expected, line), expected, info.match);
 	}
 
+	public void testUrlOffsetsWithAnsiColors() {
+		AwesomeConsoleStorage storage = AwesomeConsoleStorage.getInstance();
+		boolean preserveColors = storage.preserveAnsiColors;
+		boolean searchFiles = storage.searchFiles;
+		try {
+			storage.searchFiles = false;
+			storage.preserveAnsiColors = false;
+			String first = "https://example.com/\u001b[32mdocs";
+			String second = "https://example.org/help";
+			String line = "See (\u001b[31m" + first + "\u001b[0m), " + second;
+			List<URLLinkMatch> matches = filter.detectURLs(line);
+			assertEquals(List.of("https://example.com/docs", second), matches.stream().map(m -> m.match).toList());
+
+			// 高亮跨过链接内部的转义码，但不包含紧贴两端的颜色码、括号和标点。
+			int base = 137;
+			Filter.Result result = filter.applyFilter(line, base + line.length());
+			assertNotNull(result);
+			List<Filter.ResultItem> links = result.getResultItems();
+			assertEquals(2, links.size());
+			List<String> rawUrls = List.of(first, second);
+			for (int i = 0; i < rawUrls.size(); i++) {
+				int start = line.indexOf(rawUrls.get(i));
+				int end = start + rawUrls.get(i).length();
+				assertEquals(start, matches.get(i).start);
+				assertEquals(end, matches.get(i).end);
+				assertEquals(base + start, links.get(i).getHighlightStartOffset());
+				assertEquals(base + end, links.get(i).getHighlightEndOffset());
+			}
+
+			// 保留颜色时仍按原文匹配，不能跨过转义码拼接 URL。
+			storage.preserveAnsiColors = true;
+			assertURLDetection(first, "https://example.com/");
+		} finally {
+			storage.preserveAnsiColors = preserveColors;
+			storage.searchFiles = searchFiles;
+		}
+	}
+
 	/**
 	 * 测试ANSI颜色保留功能禁用时的路径检测
 	 * 当禁用ANSI颜色保留时，ANSI转义序列应该被移除后再进行路径识别
@@ -4552,10 +4957,10 @@ List<URLLinkMatch> matches = filter.detectURLs(line);
 		try {
 			// 测试带ANSI转义序列的路径 - 应该被移除后识别
 			// ANSI转义序列格式: \u001b[颜色代码m
-			assertPathDetection(
-				"Error in \u001b[31msrc/main.java\u001b[0m:10",
-				"src/main.java:10"
-			);
+			String line = "Error in \u001b[31msrc/main.java\u001b[0m:10\u001b[0m";
+			assertPathDetection(line, "src/main.java:10");
+			FileLinkMatch match = filter.detectPaths(line).getLast();
+			assertEquals("src/main.java\u001b[0m:10", line.substring(match.start, match.end));
 			
 			// 测试带RGB真彩色的路径
 			assertPathDetection(
@@ -5783,6 +6188,124 @@ List<URLLinkMatch> matches = filter.detectURLs(line);
 				0, filter.getIndexStatistics().getLastRebuildTime());
 	}
 
+	public void testClearInvalidatesRunningAndQueuedReloads() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
+		CompletableFuture<Void> atSwap = new CompletableFuture<>();
+		CompletableFuture<Void> release = new CompletableFuture<>();
+		filter.beforeCacheSwapHook = () -> {
+			atSwap.complete(null);
+			release.orTimeout(10, TimeUnit.SECONDS).join();
+		};
+		try {
+			CompletableFuture<Void> running = filter.scheduleReloadAsync("running", null, true);
+			atSwap.get(10, TimeUnit.SECONDS);
+			CompletableFuture<Void> queued = filter.scheduleReloadAsync("queued", null, false);
+			CompletableFuture<Void> ready = filter.whenCacheReady();
+			filter.clearCache();
+			assertTrue(queued.isCancelled());
+			ready.get(2, TimeUnit.SECONDS);
+			assertFalse(filter.isReloadScheduledOrRunning());
+			release.complete(null);
+			Assert.assertThrows(CancellationException.class, () -> running.get(10, TimeUnit.SECONDS));
+			assertFalse(filter.isCacheInitialized());
+			assertEquals(0, filter.getIndexStatistics().getLastRebuildTime());
+		} finally {
+			filter.beforeCacheSwapHook = null;
+			release.complete(null);
+		}
+	}
+
+	public void testClearDiscardsOldFailureButKeepsNewRequest() throws Exception {
+		myFixture.addFileToProject("reload/clear.ts", "export {};");
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
+		waitForReloadsToQuiesce(500, 5000);
+		CompletableFuture<Void> scanning = new CompletableFuture<>();
+		CompletableFuture<Void> release = new CompletableFuture<>();
+		filter.reloadSnapshotExclusion = file -> {
+			scanning.complete(null);
+			release.orTimeout(10, TimeUnit.SECONDS).join();
+			throw storageFailure("cleared reload");
+		};
+		try {
+			CompletableFuture<Void> old = filter.scheduleReloadAsync("old", null, true);
+			scanning.get(10, TimeUnit.SECONDS);
+			filter.clearCache();
+			filter.reloadSnapshotExclusion = null;
+			CompletableFuture<Void> next = filter.scheduleReloadAsync("after clear", null, true);
+			CompletableFuture<Void> ready = filter.whenCacheReady();
+			assertFalse(ready.isDone());
+			release.complete(null);
+			Assert.assertThrows(CancellationException.class, () -> old.get(10, TimeUnit.SECONDS));
+			next.get(10, TimeUnit.SECONDS);
+			ready.get(2, TimeUnit.SECONDS);
+			assertTrue(filter.isCacheInitialized());
+		} finally {
+			filter.reloadSnapshotExclusion = null;
+			release.complete(null);
+		}
+	}
+
+	public void testIncompleteRootsAbortReloadBeforeSwap() throws Exception {
+		AtomicInteger failAt = new AtomicInteger();
+		UncheckedIOException failure = storageFailure("incomplete roots");
+		AwesomeLinkFilter live = new AwesomeLinkFilter(getProject()) {
+			@Override
+			List<String> collectRootPaths(Stream<VirtualFile> roots) {
+				if (failAt.get() > 0 && failAt.decrementAndGet() == 0) {
+					roots = Stream.concat(roots, Stream.generate(() -> { throw failure; }));
+				}
+				return super.collectRootPaths(roots);
+			}
+		};
+		try {
+			live.whenCacheReady().get(10, TimeUnit.SECONDS);
+			AtomicInteger swaps = new AtomicInteger();
+			live.beforeCacheSwapHook = swaps::incrementAndGet;
+			// 分别在排除根和内容根收集结束前抛出异常。
+			for (int i : new int[]{1, 2}) {
+				failAt.set(i);
+				CompletableFuture<Void> reload = live.scheduleReloadAsync("incomplete roots", null, true);
+				ExecutionException thrown = Assert.assertThrows(ExecutionException.class,
+						() -> reload.get(10, TimeUnit.SECONDS));
+				assertSame(failure, thrown.getCause());
+				assertTrue(live.isCacheInitialized());
+				assertEquals(0, swaps.get());
+			}
+		} finally {
+			Disposer.dispose(live);
+		}
+	}
+
+	/** 遍历中的平台存储故障必须使整轮失败，不能把残缺的临时缓存发布为成功。 */
+	public void testStorageFailureDuringIterationPreservesPreviousIndex() throws Exception {
+		myFixture.addFileToProject("reload/keep-on-failure.ts", "export {};\n");
+		filter.scheduleReloadAsync("baseline", null, true).get(10, TimeUnit.SECONDS);
+		waitForReloadsToQuiesce(500, 5000);
+		int previousCount = filter.getTotalCachedFiles();
+		assertTrue(previousCount > 0);
+		long previousTime = filter.getIndexStatistics().getLastRebuildTime();
+		UncheckedIOException failure = storageFailure("file traversal");
+		filter.reloadSnapshotExclusion = file -> { throw failure; };
+		try {
+			CompletableFuture<Void> reload = filter.scheduleReloadAsync("storage failure", null, true);
+			ExecutionException thrown = Assert.assertThrows(ExecutionException.class,
+					() -> reload.get(10, TimeUnit.SECONDS));
+			assertSame(failure, thrown.getCause());
+			assertTrue(filter.isCacheInitialized());
+			assertEquals(previousCount, filter.getTotalCachedFiles());
+			assertEquals(previousTime, filter.getIndexStatistics().getLastRebuildTime());
+			CompletableFuture<Void> idle = filter.whenCacheReady();
+			assertTrue("空闲时仍须保留失败状态", idle.isCompletedExceptionally());
+			assertEquals(failure.getMessage(), idle.exceptionNow().getMessage());
+			assertFalse("查询失败状态不应触发重试", filter.isReloadScheduledOrRunning());
+		} finally {
+			filter.reloadSnapshotExclusion = null;
+		}
+		filter.scheduleReloadAsync("retry", null, true).get(10, TimeUnit.SECONDS);
+		assertTrue(filter.getIndexStatistics().getLastRebuildTime() > previousTime);
+		filter.whenCacheReady().get(2, TimeUnit.SECONDS);
+	}
+
 	/**
 	 * 验证空闲时 whenCacheReady 不会额外触发重建。
 	 */
@@ -6084,6 +6607,73 @@ List<URLLinkMatch> matches = filter.detectURLs(line);
 		}
 	}
 
+	/** 内存文件不会额外触发 VFS 通知，也不会被全量扫描自行补回。 */
+	private static VirtualFile vfsDeltaFile(String name) {
+		return new com.intellij.testFramework.LightVirtualFile(name);
+	}
+
+	public void testClearDiscardsQueuedVfsTasksButKeepsNewEvents() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
+		VirtualFile old = vfsDeltaFile("before-clear.ts");
+		VirtualFile current = vfsDeltaFile("after-clear.ts");
+		Runnable oldCreate = filter.createVfsUpdateTask(List.of(old), List.of(), false);
+		Runnable oldDelete = filter.createVfsUpdateTask(List.of(), List.of(current), false);
+		Runnable oldRename = filter.createVfsUpdateTask(List.of(), List.of(), true);
+
+		filter.clearCache();
+		oldCreate.run();
+		oldRename.run();
+		assertFalse("旧新增不能写回增量", filter.isUnabsorbedAdd(old));
+		assertEquals(0, filter.getTotalCachedFiles());
+		assertFalse("旧重命名不能重新排队全量", filter.isReloadScheduledOrRunning());
+		assertFalse(filter.isCacheInitialized());
+
+		filter.createVfsUpdateTask(List.of(current), List.of(), false).run();
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
+		assertTrue("清空后的新事件仍应触发重建", filter.isCacheInitialized());
+		oldDelete.run();
+		assertFalse("新索引就绪后旧删除仍须失效", filter.isUnabsorbedDelete(current));
+		assertTrue(filter.isUnabsorbedAdd(current));
+		assertEquals(List.of(current), filter.resolveCachedFilesForPath(".../" + current.getName()));
+	}
+
+	public void testDisposeDiscardsQueuedVfsChanges() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
+		VirtualFile added = vfsDeltaFile("disposed-create.ts");
+		VirtualFile deleted = vfsDeltaFile("disposed-delete.ts");
+		Runnable queued = filter.createVfsUpdateTask(List.of(added), List.of(deleted), false);
+		filter.dispose();
+		queued.run();
+		assertFalse(filter.isUnabsorbedAdd(added));
+		assertFalse(filter.isUnabsorbedDelete(deleted));
+		assertEquals(0, filter.getTotalCachedFiles());
+		assertFalse(filter.isReloadScheduledOrRunning());
+	}
+
+	public void testCreateOnlyVfsBatchHonorsIgnorePatternOnFreshThread() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
+		AwesomeConsoleStorage storage = AwesomeConsoleStorage.getInstance();
+		boolean originalUse = storage.useIgnorePattern;
+		String originalPattern = storage.getIgnorePatternText();
+		try {
+			storage.useIgnorePattern = true;
+			storage.setIgnorePatternText("^vfs-ignored\\.ts$");
+			VirtualFile ignored = vfsDeltaFile("vfs-ignored.ts");
+			VirtualFile kept = vfsDeltaFile("vfs-kept.ts");
+			AwesomeLinkFilter.IndexStatistics before = filter.getIndexStatistics();
+			Runnable queued = filter.createVfsUpdateTask(List.of(ignored, kept), List.of(), false);
+			// 独立线程保证没有从上一轮重建继承已初始化的匹配器。
+			CompletableFuture.runAsync(queued, Thread.ofPlatform()::start).get(10, TimeUnit.SECONDS);
+			AwesomeLinkFilter.IndexStatistics after = filter.getIndexStatistics();
+			assertEquals(before.getIgnoredFiles() + 1, after.getIgnoredFiles());
+			assertEquals(before.getTotalCachedFiles() + 1, after.getTotalCachedFiles());
+			assertEquals(List.of(kept), filter.resolveCachedFilesForPath(".../" + kept.getName()));
+		} finally {
+			storage.useIgnorePattern = originalUse;
+			storage.setIgnorePatternText(originalPattern);
+		}
+	}
+
 	/**
 	 * 磁盘 memo 失效后，在飞 search 不得把旧闭合结果 put 回来。
 	 * <p>
@@ -6155,32 +6745,9 @@ List<URLLinkMatch> matches = filter.detectURLs(line);
 		}
 	}
 
-	/**
-	 * firstDir 位置表与磁盘 memo 共用容量上限；触顶整体清空，memo 触顶时一并清 firstDir。
-	 */
-	public void testFirstDirLocationsCacheIsBounded() throws Exception {
+	public void testTruncatedPathDiskCacheIsBounded() throws Exception {
 		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
 		int max = AwesomeLinkFilter.TRUNCATED_PATH_DISK_CACHE_MAX_ENTRIES;
-		List<String> oneDir = List.of("/tmp/r43-bound");
-		for (int i = 0; i < max + 1; i++) {
-			filter.putFirstDirLocationsCacheForTest("fd" + i, oneDir);
-		}
-		Assert.assertTrue(
-				"firstDir 表写入上限+1 后不得超过约定上限",
-				filter.firstDirLocationsCacheSize() <= max
-		);
-		Assert.assertEquals(
-				"触顶整体清空后再写入当前条目，大小应为 1",
-				1,
-				filter.firstDirLocationsCacheSize()
-		);
-
-		filter.putFirstDirLocationsCacheForTest("keep-until-memo-cap", oneDir);
-		Assert.assertEquals(
-				"memo 未触顶时 firstDir 条目应保留",
-				2,
-				filter.firstDirLocationsCacheSize()
-		);
 		AwesomeLinkFilter.DiskSearchResult dummy = AwesomeLinkFilter.DiskSearchResult.of(
 				List.of("/tmp/r43-memo"),
 				AwesomeLinkFilter.DiskSearchStatus.EXHAUSTED
@@ -6188,11 +6755,6 @@ List<URLLinkMatch> matches = filter.detectURLs(line);
 		for (int i = 0; i < max + 1; i++) {
 			filter.putTruncatedPathDiskCacheForTest("memo/" + i + ".ts", dummy);
 		}
-		Assert.assertEquals(
-				"memo 触顶须同步清空 firstDir",
-				0,
-				filter.firstDirLocationsCacheSize()
-		);
 		Assert.assertFalse(
 				"memo 触顶清空后旧 suffix 不得仍在表中",
 				filter.isTruncatedPathDiskCached("memo/0.ts")
@@ -6255,6 +6817,42 @@ List<URLLinkMatch> matches = filter.detectURLs(line);
 			filter.beforeCacheSwapHook = null;
 			filter.reloadSnapshotExclusion = null;
 			filter.whenCacheReady().get(10, TimeUnit.SECONDS);
+		}
+	}
+
+	public void testQueuedIgnoredCreateAfterReloadIsCountedOnce() throws Exception {
+		AwesomeConsoleStorage storage = AwesomeConsoleStorage.getInstance();
+		boolean originalUse = storage.useIgnorePattern;
+		String originalPattern = storage.getIgnorePatternText();
+		String name = "queued-ignored-create.ts";
+		CompletableFuture<Runnable> queued = new CompletableFuture<>();
+		try {
+			storage.useIgnorePattern = true;
+			storage.setIgnorePatternText("^queued-ignored-create\\.ts$");
+			AwesomeLinkFilter live = new AwesomeLinkFilter(getProject()) {
+				@Override
+				void dispatchClassifiedVfsChanges(List<VirtualFile> added, List<VirtualFile> deleted, boolean rebuild) {
+					// 截留真实创建事件在提交时生成的任务，只控制它何时执行。
+					if (added.stream().anyMatch(file -> name.equals(file.getName()))) {
+						queued.complete(createVfsUpdateTask(added, deleted, rebuild));
+					} else {
+						super.dispatchClassifiedVfsChanges(added, deleted, rebuild);
+					}
+				}
+			};
+			Disposer.register(getTestRootDisposable(), live);
+			live.whenCacheReady().get(10, TimeUnit.SECONDS);
+			myFixture.addFileToProject(name, "export {};\n");
+			Runnable create = queued.get(10, TimeUnit.SECONDS);
+			live.scheduleReloadAsync("before queued create", null, true);
+			live.whenCacheReady().get(10, TimeUnit.SECONDS);
+			assertEquals("全量快照应已统计该文件", 1, live.getIndexStatistics().getIgnoredFiles());
+
+			create.run();
+			assertEquals("迟到的创建任务不能重复计数", 1, live.getIndexStatistics().getIgnoredFiles());
+		} finally {
+			storage.useIgnorePattern = originalUse;
+			storage.setIgnorePatternText(originalPattern);
 		}
 	}
 
@@ -6366,14 +6964,16 @@ List<URLLinkMatch> matches = filter.detectURLs(line);
 		try {
 			CompletableFuture<Void> reload = filter.scheduleReloadAsync("r13 dispose", null, true);
 			Assert.assertTrue("Reload should reach swap hook", arrivedAtSwap.await(10, TimeUnit.SECONDS));
+			CompletableFuture<Void> waiting = filter.whenCacheReady();
 			filter.dispose();
 			Assert.assertEquals("dispose 后缓存应为空", 0, filter.getTotalCachedFiles());
+			assertTrue("释放时应取消现有等待者", waiting.isCancelled());
+			assertFalse("已释放实例不应再显示重建中", filter.isReloadScheduledOrRunning());
+			boolean cancelledImmediately = filter.whenCacheReady().isCancelled();
 			releaseSwap.countDown();
-			try {
-				reload.get(10, TimeUnit.SECONDS);
-			} catch (Exception ignored) {
-				// dispose 可能取消 future
-			}
+			Assert.assertThrows(CancellationException.class, () -> reload.get(10, TimeUnit.SECONDS));
+			assertTrue("dispose 后的新就绪请求应立即取消，不应等待在飞重建退出", cancelledImmediately);
+			assertTrue("在飞重建退出后也不能将已释放实例报告为就绪", filter.whenCacheReady().isCancelled());
 			Assert.assertEquals(
 					"在飞 reload 不得把 snapshot 写回已 dispose 的实例",
 					0,
@@ -6508,22 +7108,34 @@ List<URLLinkMatch> matches = filter.detectURLs(line);
 		assertEquals(0, cleared.getIgnoredPercentage());
 	}
 
-	/**
-	 * 增量删除：命中缓存不减忽略数；未命中且确曾忽略才减，且不会减到负数。
-	 */
-	public void testIgnoredCountAdjustsByCacheMembership() {
-		assertEquals("Matched file delete must not change ignored count",
-				10, AwesomeLinkFilter.adjustIgnoredCountAfterRemoval(true, true, 10));
-		assertEquals("Uncached non-ignored delete must not change ignored count",
-				10, AwesomeLinkFilter.adjustIgnoredCountAfterRemoval(false, false, 10));
-		assertEquals("Ignored file delete decrements ignored count",
-				9, AwesomeLinkFilter.adjustIgnoredCountAfterRemoval(false, true, 10));
-		assertEquals("Ignored count must not go negative",
-				0, AwesomeLinkFilter.adjustIgnoredCountAfterRemoval(false, true, 0));
+	public void testIgnoredCountAdjustsByCacheMembership() throws Exception {
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
+		AwesomeConsoleStorage storage = AwesomeConsoleStorage.getInstance();
+		boolean originalUse = storage.useIgnorePattern;
+		String originalPattern = storage.getIgnorePatternText();
+		try {
+			storage.useIgnorePattern = true;
+			storage.setIgnorePatternText("^ignored-");
+			VirtualFile first = vfsDeltaFile("ignored-first.ts");
+			VirtualFile second = vfsDeltaFile("ignored-second.ts");
+			int before = filter.getIndexStatistics().getIgnoredFiles();
+			filter.processPublishedAdditions(List.of(first, first, second));
+			assertEquals(before + 2, filter.getIndexStatistics().getIgnoredFiles());
+
+			// 删除必须依据已发布的文件身份，不能按当前配置重新猜测。
+			storage.useIgnorePattern = false;
+			filter.processPublishedDeletions(List.of(first, first));
+			assertEquals("重复删除不能扣掉另一个文件", before + 1, filter.getIndexStatistics().getIgnoredFiles());
+			filter.dispose();
+			assertEquals("释放时应丢弃忽略集合", 0, filter.getIndexStatistics().getIgnoredFiles());
+		} finally {
+			storage.useIgnorePattern = originalUse;
+			storage.setIgnorePatternText(originalPattern);
+		}
 	}
 
 	/**
-	 * 删除从未索引的非内容文件不得误减 ignoredFilesCount；
+	 * 删除从未索引的非内容文件不得误减忽略数；
 	 * 确曾忽略的内容文件仍应递减；命中缓存的匹配文件删除不得改计数。
 	 */
 	public void testDeletingNonContentFileDoesNotDecreaseIgnoredCount() throws Exception {
@@ -6554,7 +7166,7 @@ List<URLLinkMatch> matches = filter.detectURLs(line);
 			fresh.whenCacheReady().get(10, TimeUnit.SECONDS);
 			waitForReloadsToQuiesce(300, 5000);
 			int canaryIgnored = fresh.getIndexStatistics().getIgnoredFiles();
-			Assert.assertTrue("应先建立 ignoredFilesCount>0 的 canary", canaryIgnored >= 1);
+			Assert.assertTrue("夹具必须包含已忽略的文件", canaryIgnored >= 1);
 			Assert.assertFalse(
 					"匹配文件应在缓存中",
 					fresh.resolveCachedFilesForPath("r41/r41-matched-keep.ts").isEmpty()
@@ -6811,49 +7423,18 @@ List<URLLinkMatch> matches = filter.detectURLs(line);
 		assertTrue("File count should be non-negative", stats.getTotalCachedFiles() >= 0);
 	}
 
-	/**
-	 * 测试清除后自动重建功能
-	 * 验证清除缓存后，首次路径检测会触发自动重建
-	 */
-	public void testAutoRebuildAfterClear() throws InterruptedException {
-		// 触发索引初始化
-		filter.detectPaths("Error in test.java:10");
-		Thread.sleep(500);
-		
-		int filesBeforeClear = filter.getTotalCachedFiles();
-		
-		// 清除缓存
+	public void testClearStaysEmptyUntilNewRebuildRequest() throws Exception {
+		String path = "reload/after-clear.ts";
+		myFixture.addFileToProject(path, "export {};");
+		filter.scheduleReloadAsync("baseline", null, true).get(10, TimeUnit.SECONDS);
+		assertFalse(filter.resolveCachedFilesForPath(path).isEmpty());
 		filter.clearCache();
-		assertEquals("Cache should be empty after clear", 0, filter.getTotalCachedFiles());
-		
-		// 触发路径检测，应该自动重建索引
-		List<FileLinkMatch> results = filter.detectPaths("Error in test.java:10");
-		assertNotNull("Detection should return non-null result", results);
-		Thread.sleep(1000); // 等待自动重建完成
-		
-		// 验证索引状态（可能已自动重建）
-		int filesAfterRebuild = filter.getTotalCachedFiles();
-		assertTrue("File count should be non-negative", filesAfterRebuild >= 0);
-		
-		// 验证路径检测功能仍然正常
-		assertNotNull(filter.detectPaths("Error in test.java:10"));
-		assertNotNull(filter.detectPaths("File: src/main.java:20"));
-		
-		// 验证统计信息可以获取
-		AwesomeLinkFilter.IndexStatistics stats = filter.getIndexStatistics();
-		assertNotNull("Statistics should not be null", stats);
-		assertTrue("File count should be non-negative", stats.getTotalCachedFiles() >= 0);
-		
-		// 再次清除并验证
-		filter.clearCache();
-		assertEquals("Cache should be empty again", 0, filter.getTotalCachedFiles());
-		
-		// 再次触发检测
-		assertNotNull(filter.detectPaths("Error in config.json:5"));
-		Thread.sleep(500);
-		
-		// 验证索引状态
-		assertTrue("File count should be non-negative", filter.getTotalCachedFiles() >= 0);
+		assertFalse(filter.detectPaths(path).isEmpty());
+		assertFalse(filter.isReloadScheduledOrRunning());
+		assertEquals(0, filter.getTotalCachedFiles());
+		filter.manualRebuild();
+		filter.whenCacheReady().get(10, TimeUnit.SECONDS);
+		assertFalse(filter.resolveCachedFilesForPath(path).isEmpty());
 	}
 
 	private long rebuildWithProgress(String reason, boolean immediate, long timeoutMs) throws Exception {
